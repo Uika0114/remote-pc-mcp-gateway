@@ -1,0 +1,17 @@
+{
+  "name": "remote-pc-mcp-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Authenticated OAuth 2.1 + Streamable HTTP MCP gateway bridging ChatGPT Web and Google Gemini Web to a user's local Windows PC.",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test --test-timeout=20000"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "remote-pc-mcp-gateway-suite": "file:..",
+    "yaml": "2.8.1"
+  }
+}

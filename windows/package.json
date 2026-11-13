@@ -1,0 +1,20 @@
+{
+  "name": "remote-pc-mcp-windows",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Windows local MCP services (Filesystem, Chrome MCP gateway + patches, AI Workbench, and Dual-Mode Tunnel Orchestrator).",
+  "scripts": {
+    "postinstall": "node ./chrome-mcp/apply-chrome-devtools-mcp-patches.mjs",
+    "patch:chrome-mcp": "node ./chrome-mcp/apply-chrome-devtools-mcp-patches.mjs",
+    "verify:chrome-mcp-patches": "node ./chrome-mcp/verify-chrome-devtools-mcp-patches.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "@modelcontextprotocol/server-filesystem": "2025.3.28",
+    "chrome-devtools-mcp": "1.5.0",
+    "mcp-proxy": "6.7.10",
+    "remote-pc-mcp-gateway-suite": "file:.."
+  }
+}

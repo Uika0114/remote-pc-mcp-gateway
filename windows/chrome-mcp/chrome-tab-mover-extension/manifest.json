@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Remote PC Tab Mover",
+  "version": "1.0.0",
+  "description": "Lets the shared Chrome MCP move existing tabs into a new browser window without reloading them.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA21Ht7bHtcX3/pbMFaXXOQyP43R81WoVTzMKgnV6lOm/pM5YYnuY9OrEYneJ/+iJEwtFU9Mh5mtjOXGePMp0Gmqg+StokQtRuZWj+Nlp5Fs1oLlr1i3UVnNLDeer0mPgLu6kCMnxmU+7FnLZ1BVt448U3hH4e/BwUf9I2T2Jg4yIeRclf+oqW1GWp/dhM7IfsPPhyQK/KtwJXsg60LPoeKbKP5YTuHuUfMAHbDqeldMEBgqI2xQ9vAv1TfXWSEXa3e0RAvA87wUxZkVUJSG3XB1howLG/33NBh1500J5amE1deQvXywoyDa+yqdLmH4WIdkJ1BSrwA4jtMbGCOgkz/wIDAQAB",
+  "permissions": ["tabs", "debugger"],
+  "minimum_chrome_version": "120"
+}
