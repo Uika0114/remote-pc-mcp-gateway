@@ -187,6 +187,12 @@ npm run scan:secrets
 
 ---
 
+## Community & Acknowledgments
+
+Thanks to the [LINUX DO](https://linux.do/) community for feedback and open-source support.
+
+---
+
 ## License
 
 Released under the [MIT License](./LICENSE).

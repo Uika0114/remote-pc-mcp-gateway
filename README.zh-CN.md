@@ -187,6 +187,12 @@ npm run scan:secrets
 
 ---
 
+## 社区与致谢
+
+感谢 [LINUX DO](https://linux.do/) 社区的交流与支持。
+
+---
+
 ## 开源协议
 
 本项目基于 [MIT License](./LICENSE) 开源发布。
