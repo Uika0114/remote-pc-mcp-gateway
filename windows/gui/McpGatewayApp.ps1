@@ -13,6 +13,16 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+$toolsDir = Join-Path $repoRoot 'tools'
+$env:PATH = "$toolsDir;$env:WINDIR\System32\OpenSSH;" + $env:PATH
+function Set-ProjectRuntimeEnvironment {
+    $dotnetDir = Join-Path $toolsDir 'dotnet'
+    if (Test-Path -LiteralPath (Join-Path $dotnetDir 'dotnet.exe')) {
+        $env:DOTNET_ROOT = $dotnetDir
+    }
+    $localCloudflared = Join-Path $toolsDir 'cloudflared.exe'
+    if (Test-Path -LiteralPath $localCloudflared) { $env:CLOUDFLARED_EXE = $localCloudflared }
+}
 if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
     $ConfigPath = Join-Path $repoRoot 'config\config.local.json'
 }
@@ -83,7 +93,7 @@ $script:isDevTest = -not [string]::IsNullOrWhiteSpace($DevTestResultJson)
 
 # Mutex isolation: sandbox uses hash of StateDir so live user instances are never touched
 $mutexHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($StateDir))).Replace('-', '').Substring(0, 12)
-$mutexName = if ($Sandbox -or $script:isRenderOnly -or $script:isDevTest) { "Local\RemotePcMcpGui_Sandbox_$mutexHash" } else { "Local\RemotePcMcpGui_Main" }
+$mutexName = "Local\RemotePcMcpGui_$mutexHash"
 $script:appMutex = $null
 if (-not $script:isRenderOnly) {
     $createdNew = $false
@@ -167,7 +177,7 @@ $i18n = @{
         Step3 = '③ 环境体检与一键启动'
         ModeTitle = '选择公网接入方式（随时可切换）'
         ModeCfQuick = '免服务器公网隧道（Cloudflare Quick 临时体验 / Named 免费固定域名）'
-        ModeCfQuickDesc = '无需购买 VPS，默认免账号 30 秒生成 trycloudflare.com 临时地址；也可在下方选填固定隧道 Token。'
+        ModeCfQuickDesc = '无需购买 VPS 或注册账号；首次启动需联网初始化，也可在下方选填固定隧道 Token。'
         ModeVps = '自建 Linux VPS 生产常驻模式（SSH 反向隧道 + Caddy 自动 HTTPS 证书）'
         ModeVpsDesc = '一键部署到你的 Ubuntu/Debian 服务器，支持自定义域名或免买域名自动使用 sslip.io 固定地址。'
         LblInstance = '本机标识名'
@@ -210,7 +220,7 @@ $i18n = @{
         BtnHide = '隐藏'
         BtnCopyUrl = '复制 MCP URL'
         BtnCopyKey = '复制 Approval Key'
-        GuideLine = '接入提示：粘贴上方 URL 添加自定义 MCP 并输入 Approval Key；在 Google Gemini 网页端请切换到输入框下方的 Task 模式调用工具。'
+        GuideLine = '接入提示：绑定后用 @ 选择应用并读取测试文件；多步骤任务优先使用 Task。功能取决于账号资格，Chat 也可支持自定义应用。'
         DashRootsTitle = '当前允许访问的本机工作区目录（支持 ↑/↓ 循环选择，按钮支持 ←/→ 循环导航）'
         BtnStart = '▶ 启动服务'
         BtnStop = '■ 停止服务'
@@ -231,8 +241,8 @@ $i18n = @{
         Step2 = '2. Folders, Guard & Alerts'
         Step3 = '3. Check & One-Click Start'
         ModeTitle = 'Select Public HTTPS Ingress Mode (Switchable Anytime)'
-        ModeCfQuick = 'Serverless Cloudflare Tunnel (30s Quick Trial or Free Fixed Named Tunnel)'
-        ModeCfQuickDesc = 'No VPS needed. Generates an instant trycloudflare.com URL, or fill optional Named Tunnel fields below.'
+        ModeCfQuick = 'Serverless Cloudflare Tunnel (Quick Trial or Named Tunnel)'
+        ModeCfQuickDesc = 'No VPS or account needed. First launch downloads dependencies; Named Tunnel fields are optional below.'
         ModeVps = 'Self-Hosted Linux VPS Mode (Persistent SSH Reverse Tunnel + Caddy Auto-HTTPS)'
         ModeVpsDesc = 'One-click deploys onto Ubuntu/Debian VPS with custom domain or zero-domain sslip.io TLS.'
         LblInstance = 'PC Label'
@@ -275,7 +285,7 @@ $i18n = @{
         BtnHide = 'Hide'
         BtnCopyUrl = 'Copy MCP URL'
         BtnCopyKey = 'Copy Approval Key'
-        GuideLine = 'Tip: Connect via ChatGPT (Settings -> Connectors) or Gemini Web (switch composer from Chat to Task mode to invoke MCP tools).'
+        GuideLine = 'Tip: After connecting, select the app with @ and read a test file. Prefer Task for multi-step work. Availability depends on your account; custom apps can also work in Chat.'
         DashRootsTitle = 'Active Allowed Directories (↑/↓ wraparound in list, ←/→ wraparound across buttons)'
         BtnStart = '▶ Start Stack'
         BtnStop = '■ Stop Stack'
@@ -635,6 +645,7 @@ function Test-StackDependenciesReady {
 }
 
 function Start-StackBackgroundProcess {
+    Set-ProjectRuntimeEnvironment
     $stackScript = Join-Path $repoRoot 'windows\bridge\stack-manager.mjs'
     $script:stackProc = Start-Process -FilePath 'node.exe' -WindowStyle Hidden -PassThru -ArgumentList @($stackScript, '--config', $ConfigPath, '--state-dir', $StateDir)
     Append-DeployLog "Started stack-manager (PID $($script:stackProc.Id))."
@@ -646,6 +657,7 @@ function Start-AsyncTaskToLog([string]$FileName, [string[]]$Arguments, [scriptbl
         return
     }
     $psi = [Diagnostics.ProcessStartInfo]::new($FileName)
+    Set-ProjectRuntimeEnvironment
     $psi.WorkingDirectory = $repoRoot
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
@@ -1048,9 +1060,9 @@ $btnOneClickVps.Add_Click({
         Set-WizardStep 1
         return
     }
-    $deployScript = Join-Path $repoRoot 'deploy\deploy-to-vps.ps1'
-    $pwshExe = (Get-Process -Id $PID).Path
     $runDeploy = {
+        $deployScript = Join-Path $repoRoot 'deploy\deploy-to-vps.ps1'
+        $pwshExe = (Get-Process -Id $PID).Path
         Append-DeployLog "Deploying gateway to VPS $($script:cfg.vps.host):$($script:cfg.vps.sshPort)..."
         Start-AsyncTaskToLog $pwshExe @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', $deployScript, '-ConfigPath', $ConfigPath) {
             $script:cfg = Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json

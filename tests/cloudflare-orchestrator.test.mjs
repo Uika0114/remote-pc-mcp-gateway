@@ -29,7 +29,8 @@ test("Cloudflare Quick Tunnel waits for both trycloudflare URL and edge registra
     "utf8",
   );
   const batPath = path.join(tmpDir, "mock-cloudflared.cmd");
-  fs.writeFileSync(batPath, `@echo off\r\n"${process.execPath}" "${mockScript}"\r\n`, "utf8");
+  // The fixture is UTF-8; cmd.exe otherwise decodes non-ASCII TEMP paths using its legacy code page.
+  fs.writeFileSync(batPath, `@echo off\r\nchcp 65001 >nul\r\n"${process.execPath}" "${mockScript}"\r\n`, "utf8");
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
   const handle = await startCloudflareTunnel({

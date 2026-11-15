@@ -26,6 +26,8 @@ GEMINI_API_KEY=""
 OPENAI_API_KEY=""
 ENABLE_CLI_VISION="0"
 TLS_INTERNAL="0"
+TLS_CERT=""
+TLS_KEY=""
 NO_SYSTEMD="0"
 DEST_ROOT=""
 DRY_RUN="0"
@@ -58,6 +60,8 @@ while [[ $# -gt 0 ]]; do
     --openai-api-key) OPENAI_API_KEY="$2"; shift 2 ;;
     --enable-cli-vision) ENABLE_CLI_VISION="$2"; shift 2 ;;
     --tls-internal) TLS_INTERNAL="1"; shift ;;
+    --tls-cert) TLS_CERT="$2"; shift 2 ;;
+    --tls-key) TLS_KEY="$2"; shift 2 ;;
     --no-systemd) NO_SYSTEMD="1"; shift ;;
     --src-dir) SRC_DIR="$2"; shift 2 ;;
     --dest-root) DEST_ROOT="$2"; shift 2 ;;
@@ -65,6 +69,15 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
+
+if [[ -n "$DEST_ROOT" && "$DRY_RUN" != "1" ]]; then
+  [[ "$DEST_ROOT" == /* && "$DEST_ROOT" != "/" && "$DEST_ROOT" != *".."* ]] || { echo "An absolute isolated destination is required." >&2; exit 2; }
+  NO_SYSTEMD="1"
+  command -v node >/dev/null && command -v caddy >/dev/null && command -v npm >/dev/null || { echo "Isolated deployment requires existing Node.js, npm and Caddy." >&2; exit 2; }
+fi
+if [[ -n "$TLS_CERT" || -n "$TLS_KEY" ]]; then
+  [[ -f "$TLS_CERT" && -f "$TLS_KEY" ]] || { echo "TLS certificate/key not found." >&2; exit 2; }
+fi
 
 if [[ "$DRY_RUN" != "1" && "$(id -u)" != "0" ]]; then
   echo "install-vps.sh must run as root (or pass --dry-run --dest-root <dir>)" >&2
@@ -113,7 +126,7 @@ SYSTEMD_DIR="${DEST_ROOT}/etc/systemd/system"
 CADDY_DIR="${DEST_ROOT}/etc/caddy"
 CADDY_CONFD="${CADDY_DIR}/conf.d"
 
-if [[ "$DRY_RUN" != "1" ]]; then
+if [[ "$DRY_RUN" != "1" && -z "$DEST_ROOT" ]]; then
   export DEBIAN_FRONTEND=noninteractive
   APT_INSTALL=(apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold")
   if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | sed 's/^v//' | cut -d. -f1)" -lt 20 ]]; then
@@ -145,7 +158,7 @@ fi
 
 ENV_FILE="$CONF_DIR/secret.env"
 umask 077
-cat > "$ENV_FILE" <<EOF
+while IFS='=' read -r key value; do printf '%s=%q\n' "$key" "$value"; done > "$ENV_FILE" <<EOF
 MCP_GATEWAY_HOST=127.0.0.1
 MCP_GATEWAY_PORT=$GATEWAY_PORT
 MCP_GATEWAY_SECRET=$GATEWAY_SECRET
@@ -163,9 +176,9 @@ MCP_GATEWAY_OAUTH_ENABLED=1
 MCP_GATEWAY_OAUTH_ISSUER=$PUBLIC_ORIGIN
 MCP_GATEWAY_OAUTH_SIGNING_KEY=$OAUTH_SIGNING_KEY
 MCP_GATEWAY_OAUTH_APPROVAL_KEY=$APPROVAL_KEY
-MCP_GATEWAY_OAUTH_CLIENT_STORE=/var/lib/remote-pc-mcp-gateway/oauth-clients.json
-MCP_GATEWAY_TASK_DIR=/var/lib/remote-pc-mcp-gateway/tasks
-MCP_GATEWAY_AUDIT_LOG=/var/log/remote-pc-mcp-gateway/audit.jsonl
+MCP_GATEWAY_OAUTH_CLIENT_STORE=$STATE_DIR/oauth-clients.json
+MCP_GATEWAY_TASK_DIR=$STATE_DIR/tasks
+MCP_GATEWAY_AUDIT_LOG=$LOG_DIR/audit.jsonl
 MCP_GATEWAY_INSTANCE_LABEL=$INSTANCE_LABEL
 MCP_GATEWAY_WORKSPACE_ROOT=$WORKSPACE_ROOT
 LOCAL_FS_MCP_URL=http://127.0.0.1:$FS_REMOTE_PORT/mcp
@@ -256,6 +269,9 @@ TLS_DIRECTIVE=""
 if [[ "$TLS_INTERNAL" == "1" ]]; then
   TLS_DIRECTIVE="  tls internal"
 fi
+if [[ -n "$TLS_CERT" ]]; then
+  TLS_DIRECTIVE="  tls $TLS_CERT $TLS_KEY"
+fi
 
 SITE_ADDR="$DOMAIN"
 if [[ "$HTTPS_PORT" != "443" ]]; then
@@ -285,7 +301,16 @@ if [[ -n "$DEST_ROOT" ]]; then
   IMPORT_TARGET="${CADDY_CONFD}/*.caddy"
 fi
 
-if [[ -f "$CADDY_DIR/Caddyfile" ]]; then
+if [[ -n "$DEST_ROOT" && "$DRY_RUN" != "1" ]]; then
+  cat > "$CADDY_DIR/Caddyfile" <<EOF
+{
+  admin off
+  http_port $HTTP_PORT
+  https_port $HTTPS_PORT
+}
+import $IMPORT_TARGET
+EOF
+elif [[ -f "$CADDY_DIR/Caddyfile" ]]; then
   if ! grep -Fq "conf.d/*.caddy" "$CADDY_DIR/Caddyfile"; then
     cp -a "$CADDY_DIR/Caddyfile" "$CADDY_DIR/Caddyfile.bak.$(date +%Y%m%d%H%M%S)"
     if [[ ( "$HTTP_PORT" != "80" || "$HTTPS_PORT" != "443" ) ]] && ! grep -Eq '^[[:space:]]*\{' "$CADDY_DIR/Caddyfile"; then
@@ -315,7 +340,56 @@ EOF
   fi
 fi
 
-if [[ "$DRY_RUN" != "1" ]]; then
+if [[ -n "$DEST_ROOT" ]]; then
+  # Generated helpers must address only this installation, including at runtime.
+  for helper in "$BIN_DIR/mcp-gateway-run" "$BIN_DIR/mcp-gateway-status" "$BIN_DIR/mcp-gateway-uninstall" "$SYSTEMD_DIR/remote-pc-mcp-gateway.service"; do
+    sed -i "s|/opt/remote-pc-mcp-gateway|$APP_DIR|g; s|/etc/remote-pc-mcp-gateway|$CONF_DIR|g; s|/var/lib/remote-pc-mcp-gateway|$STATE_DIR|g; s|/usr/local/sbin/|$BIN_DIR/|g" "$helper"
+  done
+  sed -i '/remote-pc-mcp-bridge.env/d' "$BIN_DIR/mcp-gateway-run"
+  cat > "$BIN_DIR/mcp-gateway-status" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+gateway=inactive
+caddy=inactive
+if [[ -f "$STATE_DIR/gateway.pid" ]] && kill -0 "\$(cat "$STATE_DIR/gateway.pid")" 2>/dev/null; then gateway=active; fi
+if [[ -f "$STATE_DIR/caddy.pid" ]] && kill -0 "\$(cat "$STATE_DIR/caddy.pid")" 2>/dev/null; then caddy=active; fi
+health="\$(curl -fsS --max-time 3 http://127.0.0.1:$GATEWAY_PORT/healthz 2>/dev/null || printf '{"ok":false}')"
+printf '{"gateway":"%s","caddy":"%s","health":%s}\\n' "\$gateway" "\$caddy" "\$health"
+EOF
+  chmod 0750 "$BIN_DIR/mcp-gateway-status"
+  # Isolated installations have their own PID files and never use shared service names.
+  cat > "$BIN_DIR/mcp-gateway-uninstall" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+for file in "$STATE_DIR/gateway.pid" "$STATE_DIR/caddy.pid"; do
+  if [[ -f "\$file" ]]; then
+    pid="\$(cat "\$file")"
+    if [[ -r "/proc/\$pid/cmdline" ]] && tr '\\0' ' ' < "/proc/\$pid/cmdline" | grep -Fq "$DEST_ROOT/"; then
+      kill "\$pid"
+    fi
+  fi
+done
+printf 'Stopped isolated gateway and Caddy. Files retained under %s\\n' '$DEST_ROOT'
+EOF
+  chmod 0750 "$BIN_DIR/mcp-gateway-uninstall"
+fi
+
+if [[ "$DRY_RUN" != "1" && -n "$DEST_ROOT" ]]; then
+  export XDG_DATA_HOME="$STATE_DIR/caddy-data"
+  export XDG_CONFIG_HOME="$STATE_DIR/caddy-config"
+  caddy validate --config "$CADDY_DIR/Caddyfile" >"$LOG_DIR/caddy.out.log" 2>&1 </dev/null
+  "$BIN_DIR/mcp-gateway-uninstall"
+  nohup "$BIN_DIR/mcp-gateway-run" >"$LOG_DIR/gateway.out.log" 2>&1 </dev/null &
+  echo "$!" > "$STATE_DIR/gateway.pid"
+  nohup caddy run --config "$CADDY_DIR/Caddyfile" >>"$LOG_DIR/caddy.out.log" 2>&1 </dev/null &
+  echo "$!" > "$STATE_DIR/caddy.pid"
+  for _ in $(seq 1 30); do
+    curl -fsS --max-time 2 "http://127.0.0.1:$GATEWAY_PORT/healthz" >/dev/null 2>&1 && break
+    sleep 0.3
+  done
+  curl -fsS --max-time 3 "http://127.0.0.1:$GATEWAY_PORT/healthz" >/dev/null
+  kill -0 "$(cat "$STATE_DIR/caddy.pid")"
+elif [[ "$DRY_RUN" != "1" ]]; then
   if [[ -f /etc/ssh/sshd_config ]] && grep -q '^#*GatewayPorts' /etc/ssh/sshd_config 2>/dev/null; then
     sed -i 's/^#*GatewayPorts.*/GatewayPorts no/' /etc/ssh/sshd_config
   fi

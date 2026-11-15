@@ -6,7 +6,7 @@
   "type": "module",
   "description": "One-click Remote PC MCP Gateway for OpenAI ChatGPT & Google Gemini (Cloudflare Tunnel + Self-Hosted VPS modes, Windows Native Wizard, Delete Guard & System Tray).",
   "scripts": {
-    "setup": "npm run setup:deps && npm run patch:chrome && npm run build:workbench",
+    "setup": "pwsh.exe -NoProfile -ExecutionPolicy Bypass -File ./windows/setup.ps1",
     "setup:deps": "npm --prefix ./gateway install && npm --prefix ./windows install",
     "build:workbench": "dotnet build ./windows/ai-workbench/native/WorkbenchJob.csproj --configfile ./windows/ai-workbench/native/NuGet.Config -c Release -o ./windows/ai-workbench/bin",
     "patch:chrome": "npm --prefix ./windows run patch:chrome-mcp && npm --prefix ./windows run verify:chrome-mcp-patches",

@@ -3,6 +3,7 @@ config/config.local.json
 config/*.local.json
 config/*.private.json
 config/vm-trusted-hosts
+config/vps-known-hosts
 *.env
 secret.env
 *.pem
@@ -27,6 +28,7 @@ panel.lock
 
 # Dependencies & build outputs
 node_modules/
+tools/
 windows/ai-workbench/native/bin/
 windows/ai-workbench/native/obj/
 windows/ai-workbench/bin/

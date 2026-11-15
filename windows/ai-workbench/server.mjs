@@ -131,8 +131,9 @@ export const GATEWAY_DELETE_PREFILTER =
 function resolveDefaultPwsh() {
   const candidates = [
     process.env.AI_WORKBENCH_PWSH,
+    ...(process.env.PATH || "").split(path.delimiter).filter(Boolean)
+      .map((directory) => path.join(directory.replace(/^"|"$/g, ""), "pwsh.exe")),
     "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
-    "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
   ].filter(Boolean);
   return candidates.find((p) => fs.existsSync(p)) || "pwsh.exe";
 }

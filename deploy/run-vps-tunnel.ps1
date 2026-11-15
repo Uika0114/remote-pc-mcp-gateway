@@ -22,6 +22,7 @@ $sshArgs = @(
     '-o', 'IdentitiesOnly=yes',
     '-o', 'BatchMode=yes',
     '-o', 'StrictHostKeyChecking=accept-new',
+    '-o', "UserKnownHostsFile=$(Join-Path (Split-Path -Parent $ConfigPath) 'vps-known-hosts')",
     '-o', 'ExitOnForwardFailure=yes',
     '-o', 'ServerAliveInterval=15',
     '-o', 'ServerAliveCountMax=3',

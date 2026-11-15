@@ -10,7 +10,10 @@ param(
     [int]$HttpPort = 80,
     [int]$HttpsPort = 443,
     [switch]$TlsInternal,
-    [switch]$NoSystemd
+    [switch]$NoSystemd,
+    [string]$DestRoot = "",
+    [string]$TlsCertPath = "",
+    [string]$TlsKeyPath = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,6 +66,12 @@ if ($AllowedRoot) {
     }
 }
 $cfg.connectionMode = 'vps-ssh'
+if (-not $PSBoundParameters.ContainsKey('HttpsPort') -and $cfg.vps.httpsPort) { $HttpsPort = [int]$cfg.vps.httpsPort }
+if (-not $PSBoundParameters.ContainsKey('GatewayPort') -and $cfg.vps.gatewayPort) { $GatewayPort = [int]$cfg.vps.gatewayPort }
+if (-not $PSBoundParameters.ContainsKey('HttpPort') -and $cfg.vps.httpPort) { $HttpPort = [int]$cfg.vps.httpPort }
+if (-not $DestRoot) { $DestRoot = [string]$cfg.vps.destRoot }
+if (-not $TlsCertPath) { $TlsCertPath = [string]$cfg.vps.tlsCertPath }
+if (-not $TlsKeyPath) { $TlsKeyPath = [string]$cfg.vps.tlsKeyPath }
 if (-not ($cfg.vps.PSObject.Properties.Name -contains 'httpsPort')) {
     $cfg.vps | Add-Member -NotePropertyName 'httpsPort' -NotePropertyValue $HttpsPort -Force
 } else {
@@ -139,7 +148,11 @@ $wbRemotePort = if ($vps.remoteWorkbenchPort) { [int]$vps.remoteWorkbenchPort } 
 
 $extraFlags = @()
 if ($TlsInternal) { $extraFlags += '--tls-internal' }
-if ($NoSystemd) { $extraFlags += '--no-systemd' }
+if ($NoSystemd -or $DestRoot) { $extraFlags += '--no-systemd' }
+if ($DestRoot) { $extraFlags += @('--dest-root', (ConvertTo-BashSingleQuoted $DestRoot)) }
+if ($TlsCertPath) { $extraFlags += @('--tls-cert', (ConvertTo-BashSingleQuoted $TlsCertPath)) }
+if ($TlsKeyPath) { $extraFlags += @('--tls-key', (ConvertTo-BashSingleQuoted $TlsKeyPath)) }
+$remoteStage = "/tmp/rmcp-stage-$([guid]::NewGuid().ToString('N'))"
 
 $stageRoot = Join-Path ([IO.Path]::GetTempPath()) ("mcp-gw-src-{0}" -f [guid]::NewGuid().ToString('N'))
 $stageTar = Join-Path ([IO.Path]::GetTempPath()) ("mcp-gw-deploy-{0}.tar.gz" -f [guid]::NewGuid().ToString('N'))
@@ -155,11 +168,13 @@ try {
         '-p', [string]$port,
         '-o', 'IdentitiesOnly=yes',
         '-o', 'StrictHostKeyChecking=accept-new',
+        '-o', "UserKnownHostsFile=$(Join-Path (Split-Path -Parent $ConfigPath) 'vps-known-hosts')",
+        '-o', 'BatchMode=yes',
         '-o', 'ConnectTimeout=15',
         "$user@$($vps.host)"
     )
     $installArgs = @(
-        '--src-dir', '/tmp/rmcp-stage/gateway',
+        '--src-dir', "$remoteStage/gateway",
         '--domain', (ConvertTo-BashSingleQuoted $resolvedDomain),
         '--gateway-port', [string]$GatewayPort,
         '--ssh-port', [string]$port,
@@ -185,7 +200,7 @@ try {
         '--openai-api-key', (ConvertTo-BashSingleQuoted ([string]$gh.openaiApiKey))
     ) + $extraFlags
 
-    $remoteCmd = "set -e; rm -rf /tmp/rmcp-stage && mkdir -p /tmp/rmcp-stage && tar --warning=no-unknown-keyword -xzf - -C /tmp/rmcp-stage && sed -i 's/\r$//' /tmp/rmcp-stage/deploy/install-vps.sh && bash /tmp/rmcp-stage/deploy/install-vps.sh $($installArgs -join ' ') && rm -rf /tmp/rmcp-stage"
+    $remoteCmd = "set -e; mkdir $remoteStage; trap 'rm -rf $remoteStage' EXIT; tar --warning=no-unknown-keyword -xzf - -C $remoteStage; sed -i 's/\r$//' $remoteStage/deploy/install-vps.sh; bash $remoteStage/deploy/install-vps.sh $($installArgs -join ' ')"
     $allArgs = $sshBaseArgs + @($remoteCmd)
     $bytes = [IO.File]::ReadAllBytes($stageTar)
     $psi = [Diagnostics.ProcessStartInfo]::new((Get-Command ssh.exe).Source)
@@ -199,7 +214,9 @@ try {
     $err = $p.StandardError.ReadToEnd()
     $p.WaitForExit()
     if ($p.ExitCode -ne 0) { throw "VPS install failed (exit $($p.ExitCode)): $err $out" }
-    Write-Output $out.Trim()
+    $summary = ($out.Trim() -split "\r?\n")[-1] | ConvertFrom-Json
+    if (-not $summary.installed) { throw "VPS installer did not confirm completion." }
+    Write-Output "VPS deployment completed: $resolvedDomain (HTTPS $HttpsPort)."
 } finally {
     if (Test-Path -LiteralPath $stageTar) {
         [IO.File]::Delete($stageTar)

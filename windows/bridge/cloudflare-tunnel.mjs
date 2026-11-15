@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import dns from "node:dns/promises";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const TRYCLOUDFLARE_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 const REGISTERED_RE = /Registered tunnel connection|Connection [a-f0-9-]+ registered/i;
@@ -29,6 +30,7 @@ export function resolveCloudflaredExecutable(explicitPath = "") {
   const programFiles = process.env.ProgramFiles || "C:\\Program Files";
   const candidates = [
     process.env.CLOUDFLARED_EXE,
+    fileURLToPath(new URL("../../tools/cloudflared.exe", import.meta.url)),
     localAppData ? path.join(localAppData, "Microsoft", "WinGet", "Links", "cloudflared.exe") : "",
     path.join(programFiles, "cloudflared", "cloudflared.exe"),
     path.join(programFiles, "Cloudflare", "Cloudflared", "cloudflared.exe"),
