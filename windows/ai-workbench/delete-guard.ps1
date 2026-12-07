@@ -110,27 +110,37 @@ function Get-DecodedChunks([string]$Text) {
 }
 
 function Get-ReferencedScripts([string]$Text) {
-    $res = @()
-    $execRef = '(?i)(?:^|[;&|]|&&|\|\||\bbash\b|\bsh\b|\bzsh\b|\bpwsh\b|\bpowershell(?:\.exe)?|\bpython3?\b|\bnode\b|\bnpx\b|-File)\s*[''"]?(?<p>(?:[A-Za-z]:[/\\]|\./|\.\./|/)[^\s''";|&)]*\.(?:ps1|sh|py|bat|cmd))'
+    $res = [System.Collections.Generic.List[object]]::new()
+    $execRef = '(?i)(?:^|[;&|]|&&|\|\||\bbash\b|\bsh\b|\bzsh\b|\bpwsh(?:\.exe)?\b|\bpowershell(?:\.exe)?\b|\bpython3?(?:\.exe)?\b|\bnode(?:\.exe)?\b|\bnpx\b|-File)\s*[''"]?(?<p>(?:[A-Za-z]:[/\\]|\.\.?[/\\]|/|[^\s''";|&)*?<>]+[/\\])?[^\s''";|&)*?<>]+\.(?:ps1|sh|py|bat|cmd))'
     foreach ($m in [regex]::Matches($Text, $execRef)) {
         $p = $m.Groups['p'].Value
         try {
             $full = [IO.Path]::GetFullPath($p)
             if ($full.StartsWith($GuardRoot, [StringComparison]::OrdinalIgnoreCase)) { continue }
             if ((Test-Path -LiteralPath $full -PathType Leaf) -and ((Get-Item -LiteralPath $full).Length -lt 400000)) {
-                $res += , @($full, (Get-Content -LiteralPath $full -Raw -ErrorAction SilentlyContinue))
+                $res.Add([pscustomobject]@{
+                    Path    = $full
+                    Content = [string](Get-Content -LiteralPath $full -Raw -ErrorAction SilentlyContinue)
+                })
             }
         } catch { }
     }
-    return $res
+    return $res.ToArray()
 }
 
 function Test-Danger([string]$Cmd) {
-    $parts = @(, @('commandLine', (Remove-Heredoc $Cmd)))
-    foreach ($c in (Get-DecodedChunks $Cmd)) { $parts += , @('EncodedCommand', $c) }
-    foreach ($s in (Get-ReferencedScripts $Cmd)) { $parts += , @(('script ' + $s[0]), $s[1]) }
+    $parts = [System.Collections.Generic.List[object]]::new()
+    $parts.Add([pscustomobject]@{ Origin = 'commandLine'; Text = (Remove-Heredoc $Cmd) })
+    foreach ($c in (Get-DecodedChunks $Cmd)) {
+        $parts.Add([pscustomobject]@{ Origin = 'EncodedCommand'; Text = [string]$c })
+    }
+    foreach ($s in @(Get-ReferencedScripts $Cmd)) {
+        if ($null -ne $s -and $s.Path) {
+            $parts.Add([pscustomobject]@{ Origin = ('script ' + $s.Path); Text = [string]$s.Content })
+        }
+    }
     foreach ($p in $parts) {
-        $origin = $p[0]; $text = [string]$p[1]
+        $origin = [string]$p.Origin; $text = [string]$p.Text
         if ([string]::IsNullOrEmpty($text)) { continue }
         $hits = @()
         foreach ($d in $Danger) { if ([regex]::IsMatch($text, $d[0])) { $hits += $d[1] } }

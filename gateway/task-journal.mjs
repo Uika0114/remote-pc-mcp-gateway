@@ -4,6 +4,12 @@ import path from "node:path";
 export function createTaskJournal(directory, { ttlMs = 1800000, maxBytes = 32 * 1024 * 1024, maxEntries = 256 } = {}) {
   const valid = (id) => /^[a-f0-9-]{36}$/.test(id);
   let chain = Promise.resolve();
+  let dirReady = false;
+  const ensureDir = async () => {
+    if (dirReady) return;
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    dirReady = true;
+  };
   const serialize = (fn) => {
     const work = chain.then(fn);
     chain = work.catch(() => {});
@@ -13,7 +19,7 @@ export function createTaskJournal(directory, { ttlMs = 1800000, maxBytes = 32 * 
   return {
     async load() {
       if (!directory) return [];
-      await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+      await ensureDir();
       const probe = path.join(directory, `.startup-check-${process.pid}`);
       await fs.writeFile(probe, "", { mode: 0o600 });
       await fs.unlink(probe);
@@ -46,7 +52,7 @@ export function createTaskJournal(directory, { ttlMs = 1800000, maxBytes = 32 * 
       if (!directory) return Promise.resolve();
       return serialize(async () => {
         if (!valid(task.id)) throw new Error("Invalid task journal id");
-        await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+        await ensureDir();
         const record = {
           id: task.id,
           owner: task.owner,
@@ -57,7 +63,17 @@ export function createTaskJournal(directory, { ttlMs = 1800000, maxBytes = 32 * 
           ...(task.finished ? { finished: task.finished, result: task.result } : {}),
         };
         const target = path.join(directory, `${task.id}.json`);
-        await fs.writeFile(`${target}.tmp`, JSON.stringify(record), { mode: 0o600 });
+        try {
+          await fs.writeFile(`${target}.tmp`, JSON.stringify(record), { mode: 0o600 });
+        } catch (err) {
+          if (err?.code === "ENOENT") {
+            dirReady = false;
+            await ensureDir();
+            await fs.writeFile(`${target}.tmp`, JSON.stringify(record), { mode: 0o600 });
+          } else {
+            throw err;
+          }
+        }
         await fs.rename(`${target}.tmp`, target);
       });
     },

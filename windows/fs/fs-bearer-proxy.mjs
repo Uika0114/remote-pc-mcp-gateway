@@ -22,6 +22,27 @@ if (!listenPort || !upstreamPort || !token) {
 let healthCache = { ts: 0, ok: false, detail: "" };
 let healthPending;
 
+async function checkUpstreamHealth() {
+  const healthUrl = `http://${upstreamHost}:${upstreamPort}/healthz`;
+  try {
+    const res = await fetch(healthUrl, { signal: AbortSignal.timeout(2000) });
+    if (res.status !== 404 && res.status !== 405) {
+      const body = await res.json().catch(() => ({}));
+      return {
+        ok: res.ok && body.ok !== false,
+        detail: String(body.detail || (res.ok ? "filesystem supervisor ready" : `HTTP ${res.status}`)),
+      };
+    }
+    await res.body?.cancel();
+  } catch (error) {
+    return {
+      ok: false,
+      detail: `filesystem supervisor unreachable: ${String(error.message).slice(0, 180)}`,
+    };
+  }
+  return probeFilesystem(`http://${upstreamHost}:${upstreamPort}/mcp`);
+}
+
 const server = http.createServer((req, res) => {
   if (req.method === "GET" && req.url === "/healthz") {
     req.resume();
@@ -29,12 +50,12 @@ const server = http.createServer((req, res) => {
       res.writeHead(ok ? 200 : 503, { "content-type": "application/json; charset=utf-8", connection: "close" });
       res.end(JSON.stringify({ ok, upstream: `${upstreamHost}:${upstreamPort}`, detail }));
     };
-    if (Date.now() - healthCache.ts < 3000) {
+    if (Date.now() - healthCache.ts < 2500) {
       res.writeHead(healthCache.ok ? 200 : 503, { "content-type": "application/json; charset=utf-8", connection: "close" });
       res.end(JSON.stringify({ ok: healthCache.ok, upstream: `${upstreamHost}:${upstreamPort}`, detail: `${healthCache.detail} (cached)` }));
       return;
     }
-    healthPending ||= probeFilesystem(`http://${upstreamHost}:${upstreamPort}/mcp`)
+    healthPending ||= checkUpstreamHealth()
       .then((result) => (healthCache = { ts: Date.now(), ...result }))
       .finally(() => { healthPending = undefined; });
     void healthPending.then(finishHz);

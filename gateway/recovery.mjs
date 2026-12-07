@@ -45,6 +45,7 @@ export function createRecoveryTasks({
   run,
   audit = async () => {},
   journal,
+  shouldJournal = () => true,
   totalMs = 120000,
   waitMs = 18000,
   retryBaseMs = 1000,
@@ -61,19 +62,21 @@ export function createRecoveryTasks({
   const laneLimit = (lane) => (typeof maxPerLane === "object" && maxPerLane !== null ? maxPerLane[lane] ?? 32 : maxPerLane);
 
   function sweep() {
-    const remove = (id) => {
+    const remove = (id, task) => {
       tasks.delete(id);
-      void journal?.remove(id).catch(() => {});
+      if (task?.persistJournal !== false) {
+        void journal?.remove(id).catch(() => {});
+      }
     };
     for (const [id, task] of tasks) {
-      if (task.finished && Date.now() - task.finished > ttlMs) remove(id);
+      if (task.finished && Date.now() - task.finished > ttlMs) remove(id, task);
     }
     let retained = [...tasks.values()].reduce((sum, task) => sum + (task.bytes || 0), 0);
     for (const [id, task] of tasks) {
       if (retained <= maxBytes && tasks.size <= maxRetained) break;
       if (task.finished) {
         retained -= task.bytes || 0;
-        remove(id);
+        remove(id, task);
       }
     }
   }
@@ -121,6 +124,10 @@ export function createRecoveryTasks({
             break;
           }
           task.state = "recovering";
+          if (!task.persistJournal && journal) {
+            task.persistJournal = true;
+            await journal.save(task).catch(() => {});
+          }
           await audit("tool_recovering", {
             task: task.id,
             tool: task.name,
@@ -153,7 +160,7 @@ export function createRecoveryTasks({
         bytes = 256;
       }
       task.bytes = bytes;
-      if (!stopped) await journal?.save(task).catch(() => {});
+      if (!stopped && task.persistJournal) await journal?.save(task).catch(() => {});
       sweep();
       await audit("recovery_task_complete", {
         task: task.id,
@@ -204,6 +211,7 @@ export function createRecoveryTasks({
         ...item,
         abort: new AbortController(),
         state: "completed",
+        persistJournal: true,
         bytes: item.result ? Buffer.byteLength(JSON.stringify(item.result)) : 0,
       };
       tasks.set(task.id, task);
@@ -243,6 +251,7 @@ export function createRecoveryTasks({
           next_action: "Call wait without task_id, then retry this request.",
         });
       }
+      const persistJournal = Boolean(journal && shouldJournal(name, args));
       const task = {
         id: randomUUID(),
         name,
@@ -253,13 +262,16 @@ export function createRecoveryTasks({
         abort: new AbortController(),
         attempts: 0,
         state: "running",
+        persistJournal,
       };
       tasks.set(task.id, task);
-      try {
-        await journal?.save(task);
-      } catch {
-        tasks.delete(task.id);
-        throw new Error("Task journal unavailable; operation was not submitted");
+      if (persistJournal) {
+        try {
+          await journal.save(task);
+        } catch {
+          tasks.delete(task.id);
+          throw new Error("Task journal unavailable; operation was not submitted");
+        }
       }
       task.done = execute(task);
       return wait(task.id, owner);

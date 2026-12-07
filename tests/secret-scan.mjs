@@ -4,8 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SKIP_DIRS = new Set([".git", "node_modules", ".codexflow", "_dev", "bin", "obj", "state", "logs"]);
-const BINARY_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".exe", ".dll", ".pdb"]);
+const SKIP_DIRS = new Set([".git", "node_modules", ".codexflow", "_dev", "bin", "bin-prev", "bin-next", "obj", "state", "logs", "tools", "runtime"]);
+const BINARY_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".exe", ".dll", ".pdb", ".zip", ".nupkg"]);
 
 const ALLOWED_IPV4 = new Set([
   "127.0.0.1",
@@ -100,6 +100,7 @@ function walk(dir) {
     scannedFiles += 1;
     const ext = path.extname(entry.name).toLowerCase();
     if (BINARY_EXTS.has(ext)) continue;
+    if (fs.statSync(full).size > 8 * 1024 * 1024) continue;
 
     const text = fs.readFileSync(full, "utf8");
     const lines = text.split(/\r?\n/);

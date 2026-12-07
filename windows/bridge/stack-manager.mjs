@@ -189,7 +189,7 @@ export function ensureInitializedConfig(configPath) {
   return raw;
 }
 
-function buildGatewayEnv(cfg, resolvedState, logsDir, publicOrigin) {
+export function buildGatewayEnv(cfg, resolvedState, logsDir, publicOrigin) {
   const gh = cfg.guardsAndHooks || {};
   const visionBackend = String(gh.visionBackend || "auto");
   const cliVision = ["cli-auto", "codex-cli", "gemini-cli"].includes(visionBackend) ? "1" : "0";
@@ -283,11 +283,25 @@ export async function startLocalStack({ configPath, stateDir, sandbox = false, c
     }
   };
 
-  const flushStatus = () => {
+  let lastStatusSignature = "";
+  const statusSignature = () =>
+    JSON.stringify({
+      phase: runtime.phase,
+      publicOrigin: runtime.publicOrigin,
+      mcpUrl: runtime.mcpUrl,
+      lastError: runtime.lastError,
+      services: runtime.services,
+      recentEvents: runtime.recentEvents,
+    });
+
+  const flushStatus = (force = false) => {
+    const nextSig = statusSignature();
+    if (!force && nextSig === lastStatusSignature) return;
+    lastStatusSignature = nextSig;
     runtime.updatedAt = new Date().toISOString();
     writeAtomicJson(statusFile, runtime);
   };
-  flushStatus();
+  flushStatus(true);
 
   function spawnOwned(label, command, args, envExtra = {}) {
     const outStream = fs.openSync(path.join(logsDir, `${label}.out.log`), "a");
@@ -399,10 +413,13 @@ export async function startLocalStack({ configPath, stateDir, sandbox = false, c
       wbHelper,
     ];
     if (gh.enableDeleteGuard === false) wbArgs.push("--disable-delete-guard");
-    const wbProc = spawnOwned("ai-workbench", process.execPath, wbArgs, {
-      AI_WORKBENCH_ENABLE_DELETE_GUARD: gh.enableDeleteGuard === false ? "0" : "1",
-    });
-    runtime.services.workbench.pid = wbProc.pid;
+    if (cfg.gateway.enableCommands) {
+      const wbProc = spawnOwned("ai-workbench", process.execPath, wbArgs, {
+        AI_WORKBENCH_ENABLE_DELETE_GUARD: gh.enableDeleteGuard === false ? "0" : "1",
+        ...(cfg.workbenchPwsh ? { AI_WORKBENCH_PWSH: cfg.workbenchPwsh, DOTNET_ROOT: path.join(REPO_ROOT, "tools/dotnet") } : {}),
+      });
+      runtime.services.workbench.pid = wbProc.pid;
+    }
 
     // 3. Start or Reuse Chrome MCP Gateway
     if (cfg.gateway.enableChrome) {
@@ -420,7 +437,7 @@ export async function startLocalStack({ configPath, stateDir, sandbox = false, c
           "--",
           process.execPath,
           devtoolsEntry,
-          `--browserUrl=http://127.0.0.1:${cfg.localPorts.chromeCdp}`,
+          ...(cfg.localPorts.chromeAutoConnect ? ["--autoConnect", "--no-usage-statistics"] : [`--browserUrl=http://127.0.0.1:${cfg.localPorts.chromeCdp}`]),
           "--experimental-page-id-routing",
         ]);
         runtime.services.chromeMcp.pid = chromeProc.pid;
@@ -429,7 +446,7 @@ export async function startLocalStack({ configPath, stateDir, sandbox = false, c
 
     const [fsOk, wbOk] = await Promise.all([
       waitHttpOk(`http://127.0.0.1:${cfg.localPorts.fsBearer}/healthz`, {}, 20000),
-      waitHttpOk(`http://127.0.0.1:${cfg.localPorts.workbench}/health`, { Authorization: `Bearer ${cfg.tokens.workbenchToken}` }, 15000),
+      cfg.gateway.enableCommands ? waitHttpOk(`http://127.0.0.1:${cfg.localPorts.workbench}/health`, { Authorization: `Bearer ${cfg.tokens.workbenchToken}` }, 15000) : Promise.resolve(true),
     ]);
     runtime.services.fsMcp.ok = fsOk;
     runtime.services.workbench.ok = wbOk;
@@ -443,13 +460,15 @@ export async function startLocalStack({ configPath, stateDir, sandbox = false, c
     }
 
     // 4. Start Public Ingress + Gateway according to connectionMode
-    if (cfg.connectionMode === "cloudflare-quick" || cfg.connectionMode === "cloudflare-named") {
-      const cfMode = cfg.connectionMode === "cloudflare-named" ? "named" : "quick";
+    const CF_MODE_BY_CONNECTION_MODE = { "cloudflare-quick": "quick", "cloudflare-named": "named", "cloudflare-named-local": "named-local" };
+    const cfMode = CF_MODE_BY_CONNECTION_MODE[cfg.connectionMode];
+    if (cfMode) {
       tunnelHandle = await startCloudflareTunnel({
         mode: cfMode,
         targetUrl: `http://127.0.0.1:${cfg.gateway.localPort}`,
         namedTunnelToken: cfg.cloudflare?.namedTunnelToken || "",
         publicHostname: cfg.cloudflare?.publicHostname || "",
+        configFile: cfg.cloudflare?.configFile || "",
         cloudflaredExe,
       });
       runtime.publicOrigin = tunnelHandle.publicOrigin;
@@ -506,77 +525,88 @@ export async function startLocalStack({ configPath, stateDir, sandbox = false, c
     throw error;
   }
 
+  let pollBusy = false;
+  let pollTicks = 0;
   const pollTimer = setInterval(async () => {
-    if (stopping) return;
-    if (fs.existsSync(controlFile)) {
-      try {
-        const cmd = JSON.parse(fs.readFileSync(controlFile, "utf8"));
-        fs.unlinkSync(controlFile);
-        if (cmd.action === "stop") {
-          clearInterval(pollTimer);
-          await stopAll();
-          process.exit(0);
+    if (stopping || pollBusy) return;
+    pollBusy = true;
+    try {
+      if (fs.existsSync(controlFile)) {
+        try {
+          const cmd = JSON.parse(fs.readFileSync(controlFile, "utf8"));
+          fs.unlinkSync(controlFile);
+          if (cmd.action === "stop") {
+            clearInterval(pollTimer);
+            await stopAll();
+            process.exit(0);
+          }
+        } catch {}
+      }
+
+      pollTicks += 1;
+      const runHealthProbes = pollTicks % 3 === 1;
+      if (runHealthProbes) {
+        const prevFs = runtime.services.fsMcp.ok;
+        const prevWb = runtime.services.workbench.ok;
+        const prevGw = runtime.services.gateway.ok;
+
+        runtime.services.fsMcp.ok = await waitHttpOk(`http://127.0.0.1:${cfg.localPorts.fsBearer}/healthz`, {}, 2000);
+        runtime.services.workbench.ok = cfg.gateway.enableCommands ? await waitHttpOk(
+          `http://127.0.0.1:${cfg.localPorts.workbench}/health`,
+          { Authorization: `Bearer ${cfg.tokens.workbenchToken}` },
+          2000,
+        ) : true;
+        if (cfg.gateway.enableChrome) {
+          runtime.services.chromeMcp.ok = await waitHttpOk(`http://127.0.0.1:${cfg.localPorts.chromeMcp}/gateway/status`, {}, 2000);
         }
-      } catch {}
-    }
+        if (cfg.connectionMode !== "vps-ssh") {
+          runtime.services.gateway.ok = await waitHttpOk(`http://127.0.0.1:${cfg.gateway.localPort}/healthz`, {}, 2000);
+        }
 
-    const prevFs = runtime.services.fsMcp.ok;
-    const prevWb = runtime.services.workbench.ok;
-    const prevGw = runtime.services.gateway.ok;
-
-    runtime.services.fsMcp.ok = await waitHttpOk(`http://127.0.0.1:${cfg.localPorts.fsBearer}/healthz`, {}, 2000);
-    runtime.services.workbench.ok = await waitHttpOk(
-      `http://127.0.0.1:${cfg.localPorts.workbench}/health`,
-      { Authorization: `Bearer ${cfg.tokens.workbenchToken}` },
-      2000,
-    );
-    if (cfg.gateway.enableChrome) {
-      runtime.services.chromeMcp.ok = await waitHttpOk(`http://127.0.0.1:${cfg.localPorts.chromeMcp}/gateway/status`, {}, 2000);
-    }
-    if (cfg.connectionMode !== "vps-ssh") {
-      runtime.services.gateway.ok = await waitHttpOk(`http://127.0.0.1:${cfg.gateway.localPort}/healthz`, {}, 2000);
-    }
-
-    if (gh.notifyOnServiceError !== false) {
-      if (prevFs && !runtime.services.fsMcp.ok) emitNotificationEvent("service_error", "error", "Filesystem MCP Offline", "Local Filesystem MCP health check failed.");
-      if (prevWb && !runtime.services.workbench.ok) emitNotificationEvent("service_error", "error", "AI Workbench Offline", "Local AI Workbench health check failed.");
-      if (prevGw && !runtime.services.gateway.ok) emitNotificationEvent("service_error", "error", "MCP Gateway Offline", "Local OAuth MCP Gateway health check failed.");
-    }
-
-    for (const row of readNewJsonlEntries(wbEventsFile, wbCursor)) {
-      if (row.event === "delete_guard_blocked" && gh.notifyOnDeleteBlocked !== false) {
-        emitNotificationEvent(
-          "delete_blocked",
-          "warning",
-          "Delete Guard Paused Command",
-          `Paused destructive command for 2-step check: ${String(row.commandPreview || "").slice(0, 120)}`,
-        );
+        if (gh.notifyOnServiceError !== false) {
+          if (prevFs && !runtime.services.fsMcp.ok) emitNotificationEvent("service_error", "error", "Filesystem MCP Offline", "Local Filesystem MCP health check failed.");
+          if (prevWb && !runtime.services.workbench.ok) emitNotificationEvent("service_error", "error", "AI Workbench Offline", "Local AI Workbench health check failed.");
+          if (prevGw && !runtime.services.gateway.ok) emitNotificationEvent("service_error", "error", "MCP Gateway Offline", "Local OAuth MCP Gateway health check failed.");
+        }
       }
-    }
 
-    for (const row of readNewJsonlEntries(gwAuditFile, gwCursor)) {
-      if (row.event === "oauth_authorized" && gh.notifyOnOAuthAuthorized !== false) {
-        emitNotificationEvent(
-          "oauth_authorized",
-          "info",
-          "New OAuth MCP Connection",
-          `Authorized ${row.platform === "google" ? "Google Gemini" : "OpenAI ChatGPT"} (${row.clientName || row.clientId}).`,
-        );
+      for (const row of readNewJsonlEntries(wbEventsFile, wbCursor)) {
+        if (row.event === "delete_guard_blocked" && gh.notifyOnDeleteBlocked !== false) {
+          emitNotificationEvent(
+            "delete_blocked",
+            "warning",
+            "Delete Guard Paused Command",
+            `Paused destructive command for 2-step check: ${String(row.commandPreview || "").slice(0, 120)}`,
+          );
+        }
       }
-      if (row.event === "tool_call") {
-        lastToolCallAt = Date.now();
-        idlePending = true;
+
+      for (const row of readNewJsonlEntries(gwAuditFile, gwCursor)) {
+        if (row.event === "oauth_authorized" && gh.notifyOnOAuthAuthorized !== false) {
+          emitNotificationEvent(
+            "oauth_authorized",
+            "info",
+            "New OAuth MCP Connection",
+            `Authorized ${row.platform === "google" ? "Google Gemini" : "OpenAI ChatGPT"} (${row.clientName || row.clientId}).`,
+          );
+        }
+        if (row.event === "tool_call") {
+          lastToolCallAt = Date.now();
+          idlePending = true;
+        }
       }
-    }
 
-    const idleSec = Math.max(10, Number(gh.idleCompleteSeconds) || 25);
-    if (gh.notifyOnTaskIdleComplete && idlePending && lastToolCallAt > 0 && Date.now() - lastToolCallAt >= idleSec * 1000) {
-      idlePending = false;
-      emitNotificationEvent("task_idle_complete", "info", "MCP Task Activity Settled", `No tool calls for ${idleSec}s — remote AI turn may be ready for review.`);
-    }
+      const idleSec = Math.max(10, Number(gh.idleCompleteSeconds) || 25);
+      if (gh.notifyOnTaskIdleComplete && idlePending && lastToolCallAt > 0 && Date.now() - lastToolCallAt >= idleSec * 1000) {
+        idlePending = false;
+        emitNotificationEvent("task_idle_complete", "info", "MCP Task Activity Settled", `No tool calls for ${idleSec}s — remote AI turn may be ready for review.`);
+      }
 
-    flushStatus();
-  }, 3000);
+      flushStatus();
+    } finally {
+      pollBusy = false;
+    }
+  }, 1500);
   pollTimer.unref();
 
   return { runtime, statusFile, stop: async () => { clearInterval(pollTimer); await stopAll(); } };

@@ -775,28 +775,48 @@ function Set-MainView([string]$ViewName) {
     $btnSwitchView.Text = if ($ViewName -eq 'wizard') { T 'BtnToDash' } else { T 'BtnToWizard' }
 }
 
-function Refresh-StatusFromState {
+$script:lastStatusMtimeTicks = -1L
+$script:lastStatusSnapshot = $null
+$script:lastUiPaintedVisible = $false
+$script:lastCfgGuardSig = ''
+
+function Refresh-StatusFromState([switch]$Force) {
     $statusFile = Join-Path $StateDir 'runtime-status.json'
-    $st = $null
+    $mtimeTicks = 0L
     if (Test-Path -LiteralPath $statusFile) {
-        try { $st = Get-Content -Raw -LiteralPath $statusFile | ConvertFrom-Json } catch {}
+        try { $mtimeTicks = (Get-Item -LiteralPath $statusFile).LastWriteTimeUtc.Ticks } catch { $mtimeTicks = 0L }
     }
+    $guardOn = ($script:cfg.guardsAndHooks.enableDeleteGuard -ne $false)
+    $notifyOn = [bool]$script:cfg.guardsAndHooks.enableTrayNotifications
+    $cfgSig = "$guardOn|$notifyOn|$($script:isZh)|$($script:showUrlPlain)|$($script:showKeyPlain)"
+
+    $fileChanged = ($mtimeTicks -ne $script:lastStatusMtimeTicks)
+    $cfgChanged = ($cfgSig -ne $script:lastCfgGuardSig)
+    if (-not $Force -and -not $fileChanged -and -not $cfgChanged -and (-not $form.Visible -or $script:lastUiPaintedVisible)) {
+        return
+    }
+
+    if ($fileChanged -or $Force) {
+        $stFetched = $null
+        if ($mtimeTicks -gt 0L) {
+            try { $stFetched = Get-Content -Raw -LiteralPath $statusFile | ConvertFrom-Json } catch {}
+        }
+        $script:lastStatusSnapshot = $stFetched
+        $script:lastStatusMtimeTicks = $mtimeTicks
+    }
+    $script:lastCfgGuardSig = $cfgSig
+    $st = $script:lastStatusSnapshot
+
     $running = [bool]($st -and $st.phase -eq 'running')
     if ($st -and $st.mcpUrl) { $script:rawMcpUrl = [string]$st.mcpUrl }
     if ($st -and $st.approvalKey) { $script:rawApprovalKey = [string]$st.approvalKey }
 
-    $guardOn = ($script:cfg.guardsAndHooks.enableDeleteGuard -ne $false)
-    $notifyOn = [bool]$script:cfg.guardsAndHooks.enableTrayNotifications
-    if ($script:isZh) {
-        $lblSafetyBadge.Text = ("删除守卫: {0}   |   托盘通知: {1}" -f $(if($guardOn){'已启用 ✓'}else{'已关闭'}), $(if($notifyOn){'已开启 🔔'}else{'按需可选'}))
-    } else {
-        $lblSafetyBadge.Text = ("Delete Guard: {0}   |   Tray Alerts: {1}" -f $(if($guardOn){'ON ✓'}else{'OFF'}), $(if($notifyOn){'ON 🔔'}else{'Opt-in'}))
-    }
-
     if ($st -and $st.recentEvents) {
+        $activeIds = [System.Collections.Generic.HashSet[string]]::new()
         foreach ($ev in @($st.recentEvents)) {
             $evId = [string]$ev.id
             if ([string]::IsNullOrWhiteSpace($evId)) { continue }
+            [void]$activeIds.Add($evId)
             if (-not $script:eventCursorPrimed) {
                 [void]$script:seenEventIds.Add($evId)
                 continue
@@ -810,9 +830,25 @@ function Refresh-StatusFromState {
                 try { $script:tray.ShowBalloonTip(5000, [string]$ev.title, [string]$ev.message, $tipIcon) } catch {}
             }
         }
+        if ($script:seenEventIds.Count -gt 250) {
+            $script:seenEventIds.Clear()
+            foreach ($aid in $activeIds) { [void]$script:seenEventIds.Add($aid) }
+        }
         $script:eventCursorPrimed = $true
     } else {
         $script:eventCursorPrimed = $true
+    }
+
+    if (-not $Force -and -not $form.Visible) {
+        $script:lastUiPaintedVisible = $false
+        return
+    }
+    $script:lastUiPaintedVisible = $form.Visible
+
+    if ($script:isZh) {
+        $lblSafetyBadge.Text = ("删除守卫: {0}   |   托盘通知: {1}" -f $(if($guardOn){'已启用 ✓'}else{'已关闭'}), $(if($notifyOn){'已开启 🔔'}else{'按需可选'}))
+    } else {
+        $lblSafetyBadge.Text = ("Delete Guard: {0}   |   Tray Alerts: {1}" -f $(if($guardOn){'ON ✓'}else{'OFF'}), $(if($notifyOn){'ON 🔔'}else{'Opt-in'}))
     }
 
     if ($running) {
@@ -909,7 +945,7 @@ function Apply-Language {
     $btnGoWizard.Text = T 'BtnOpenWiz'
     $btnHideTray.Text = T 'BtnHideTray'
     $btnSwitchView.Text = if ($script:currentMainView -eq 'wizard') { T 'BtnToDash' } else { T 'BtnToWizard' }
-    Refresh-StatusFromState
+    Refresh-StatusFromState -Force
 }
 
 # ==================== WIRE ALL INTERACTIVE EVENT HANDLERS ====================
@@ -932,7 +968,7 @@ $btnWizNext.Add_Click({ Sync-ControlsToConfig; Set-WizardStep ($script:currentWi
 
 foreach ($cb in @($chkChrome, $chkCmd, $chkDelGuard, $chkTrayNotify, $chkCtx)) {
     $cb.Add_CheckedChanged({
-        if (-not $script:isRenderOnly) { Sync-ControlsToConfig; Refresh-StatusFromState }
+        if (-not $script:isRenderOnly) { Sync-ControlsToConfig; Refresh-StatusFromState -Force }
     })
 }
 $cmbVision.Add_SelectedIndexChanged({
@@ -1285,7 +1321,7 @@ $miCopyKey.Add_Click({ [void](Set-SafeClipboard $script:rawApprovalKey) })
 $miToggleNotify.Add_Click({
     $chkTrayNotify.Checked = -not $chkTrayNotify.Checked
     Sync-ControlsToConfig
-    Refresh-StatusFromState
+    Refresh-StatusFromState -Force
 })
 $script:allowExit = $false
 $miExit.Add_Click({ $script:allowExit = $true; $script:tray.Visible = $false; $form.Close() })
@@ -1304,6 +1340,9 @@ $form.Add_FormClosing({
     }
 })
 
+$form.Add_VisibleChanged({
+    if ($form.Visible) { Refresh-StatusFromState -Force }
+})
 $uiTimer = [System.Windows.Forms.Timer]::new()
 $uiTimer.Interval = 2000
 $uiTimer.Add_Tick({ Refresh-StatusFromState })

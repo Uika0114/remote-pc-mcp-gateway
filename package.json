@@ -8,9 +8,9 @@
   "scripts": {
     "setup": "pwsh.exe -NoProfile -ExecutionPolicy Bypass -File ./windows/setup.ps1",
     "setup:deps": "npm --prefix ./gateway install && npm --prefix ./windows install",
-    "build:workbench": "dotnet build ./windows/ai-workbench/native/WorkbenchJob.csproj --configfile ./windows/ai-workbench/native/NuGet.Config -c Release -o ./windows/ai-workbench/bin",
+    "build:workbench": "dotnet build ./windows/ai-workbench/native/WorkbenchJob.csproj --configfile ./windows/ai-workbench/native/NuGet.Config --disable-build-servers -c Release -o ./windows/ai-workbench/bin",
     "patch:chrome": "npm --prefix ./windows run patch:chrome-mcp && npm --prefix ./windows run verify:chrome-mcp-patches",
-    "test": "node --max-old-space-size=256 --test --test-concurrency=1 --test-timeout=60000 ./tests/gateway-oauth-dual-platform.test.mjs ./tests/gateway-recovery-policy.test.mjs ./tests/cloudflare-orchestrator.test.mjs ./tests/ai-workbench.test.mjs ./tests/vps-installer-dryrun.test.mjs ./tests/guards-notifications-vision.test.mjs",
+    "test": "node --max-old-space-size=256 --test --test-concurrency=1 --test-timeout=60000 ./tests/gateway-oauth-dual-platform.test.mjs ./tests/gateway-recovery-policy.test.mjs ./tests/cloudflare-orchestrator.test.mjs ./tests/ai-workbench.test.mjs ./tests/vps-installer-dryrun.test.mjs ./tests/guards-notifications-vision.test.mjs ./tests/performance-regressions.test.mjs",
     "scan:secrets": "node --max-old-space-size=256 ./tests/secret-scan.mjs"
   }
 }

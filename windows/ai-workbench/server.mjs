@@ -128,9 +128,62 @@ const panelTools = new Set(["get_command_output", "stop_command"]);
 export const GATEWAY_DELETE_PREFILTER =
   /\b(?:rm|Remove-Item|rmdir|rd|del)\b|Directory\]::Delete|shutil\.rmtree|\bgit\b[\s\S]{0,120}\b(?:reset|clean|restore|checkout)\b|[-/]EncodedCommand\b|\.(?:ps1|sh|py|bat|cmd)(?:$|[\s'";|&)])/i;
 
+const GUARD_DANGER_TOKEN_RE =
+  /\b(?:rm|Remove-Item|ri|rmdir|rd|del|erase|unlink|rmtree)\b|Directory\]::Delete|File\]::Delete|\bgit\b[\s\S]{0,160}\b(?:reset|clean|restore|checkout)\b/i;
+const GUARD_ENCODED_CMD_RE = /[-/]EncodedCommand\s+([A-Za-z0-9+/=]{16,})/gi;
+const GUARD_EXEC_SCRIPT_RE =
+  /(?:^|[;&|]|&&|\|\||\bbash\b|\bsh\b|\bzsh\b|\bpwsh(?:\.exe)?\b|\bpowershell(?:\.exe)?\b|\bpython3?(?:\.exe)?\b|\bnode(?:\.exe)?\b|\bnpx\b|-File)\s*['"]?((?:[A-Za-z]:[/\\]|\.\.?[/\\]|\/|[^\s'";|&)*?<>]+\/)?[^\s'";|&)*?<>]+\.(?:ps1|sh|py|bat|cmd))/gi;
+
+export function mightNeedDeleteGuard(command, cwd = process.cwd(), guardRoot = "") {
+  const text = String(command || "");
+  if (GUARD_DANGER_TOKEN_RE.test(text)) return true;
+
+  GUARD_ENCODED_CMD_RE.lastIndex = 0;
+  let encMatch;
+  while ((encMatch = GUARD_ENCODED_CMD_RE.exec(text)) !== null) {
+    try {
+      const decoded = Buffer.from(encMatch[1], "base64").toString("utf16le");
+      if (
+        GUARD_DANGER_TOKEN_RE.test(decoded) ||
+        /[-/]EncodedCommand\b|\.(?:ps1|sh|py|bat|cmd)\b/i.test(decoded)
+      ) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+
+  const normGuard = guardRoot ? path.resolve(guardRoot).toLowerCase() : "";
+  const bases = [...new Set([cwd, process.cwd()].filter(Boolean).map((b) => path.resolve(b)))];
+  GUARD_EXEC_SCRIPT_RE.lastIndex = 0;
+  let scriptMatch;
+  while ((scriptMatch = GUARD_EXEC_SCRIPT_RE.exec(text)) !== null) {
+    const rawRef = scriptMatch[1];
+    const candidates = path.isAbsolute(rawRef)
+      ? [path.resolve(rawRef)]
+      : bases.map((base) => path.resolve(base, rawRef));
+    for (const full of candidates) {
+      if (normGuard && full.toLowerCase().startsWith(normGuard)) continue;
+      try {
+        if (!fs.existsSync(full)) continue;
+        const st = fs.statSync(full);
+        if (!st.isFile() || st.size >= 400000) continue;
+        const scriptBody = fs.readFileSync(full, "utf8");
+        if (GUARD_DANGER_TOKEN_RE.test(scriptBody)) return true;
+      } catch {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 function resolveDefaultPwsh() {
   const candidates = [
     process.env.AI_WORKBENCH_PWSH,
+    path.resolve(HERE, "..", "..", "tools", "pwsh", "pwsh.exe"),
     ...(process.env.PATH || "").split(path.delimiter).filter(Boolean)
       .map((directory) => path.join(directory.replace(/^"|"$/g, ""), "pwsh.exe")),
     "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
@@ -156,6 +209,7 @@ export class Workbench {
     this.eventsLog = path.join(this.root, "events.jsonl");
     this.starting = new Set();
     this.finals = new Map();
+    this.taskCache = null;
     for (const sub of ["tasks", "commands", "contexts", "sessions"]) {
       fs.mkdirSync(path.join(this.root, sub), { recursive: true });
     }
@@ -168,11 +222,38 @@ export class Workbench {
   }
 
   file(kind, key) { return path.join(this.root, kind, `${id(key, kind)}.json`); }
-  task(tagId) { const task = read(this.file("tasks", tagId)); if (!task) throw new Error("Task not found"); return task; }
+  _ensureTaskCache() {
+    if (this.taskCache) return this.taskCache;
+    this.taskCache = new Map();
+    for (const f of fs.readdirSync(path.join(this.root, "tasks"))) {
+      if (!f.endsWith(".json")) continue;
+      try {
+        const t = read(path.join(this.root, "tasks", f));
+        if (t?.tagId) this.taskCache.set(t.tagId, t);
+      } catch {}
+    }
+    return this.taskCache;
+  }
+  readTaskOptional(tagId) {
+    const cache = this._ensureTaskCache();
+    if (cache.has(tagId)) return cache.get(tagId);
+    const task = read(this.file("tasks", tagId));
+    if (task?.tagId) cache.set(tagId, task);
+    return task;
+  }
+  task(tagId) {
+    const task = this.readTaskOptional(tagId);
+    if (!task) throw new Error("Task not found");
+    return task;
+  }
   context(contextId) { const c = read(this.file("contexts", contextId)); if (!c) throw new Error("Invalid contextId"); return c; }
   directory(commandId) { return path.join(this.root, "commands", id(commandId, "commandId")); }
-  tasks() { return fs.readdirSync(path.join(this.root, "tasks")).filter((f) => f.endsWith(".json")).map((f) => read(path.join(this.root, "tasks", f))); }
-  saveTask(task) { write(this.file("tasks", task.tagId), task); this.indexAdd(task); }
+  tasks() { return [...this._ensureTaskCache().values()]; }
+  saveTask(task) {
+    write(this.file("tasks", task.tagId), task);
+    this._ensureTaskCache().set(task.tagId, task);
+    this.indexAdd(task);
+  }
   sessionTag(sessionKey) { return `t_${digest(["session", sessionKey]).slice(0, 32)}`; }
   indexAdd(task) {
     if (!this.index || !task) return;
@@ -190,7 +271,7 @@ export class Workbench {
     const result = [];
     tags.add(this.sessionTag(sessionKey));
     for (const tagId of tags) {
-      const task = read(this.file("tasks", tagId));
+      const task = this.readTaskOptional(tagId);
       if (task?.sessionKey === sessionKey) {
         result.push(task);
         this.indexAdd(task);
@@ -310,8 +391,159 @@ export class Workbench {
     return { ok: true, pid: process.pid, total, tasks, selected };
   }
 
-  prune({ now = Date.now(), reviewedAgeMs = DAY } = {}) {
-    const result = { at: new Date(now).toISOString(), archivedTasks: 0, archivedCommands: 0, errors: [] };
+  prune({
+    now = Date.now(),
+    reviewedAgeMs = 2 * DAY,
+    minRetained = reviewedAgeMs > 0 ? 200 : 0,
+    maxRetained = 500,
+  } = {}) {
+    const minGraceMs = reviewedAgeMs > 0 ? Math.min(reviewedAgeMs, 15 * 60e3) : 0;
+    const errors = [];
+    let archivedTasks = 0;
+    let archivedCommands = 0;
+    let archivedSessions = 0;
+    let archivedContexts = 0;
+
+    const keptSessions = new Set();
+    const keptContexts = new Set();
+    const keptCommands = new Set();
+    const candidates = [];
+
+    const markKept = (task) => {
+      if (task.sessionKey) keptSessions.add(task.sessionKey);
+      if (task.contextId) keptContexts.add(task.contextId);
+      for (const c of task.commands || []) keptCommands.add(c.commandId);
+    };
+
+    for (const task of this.tasks()) {
+      if (!task?.tagId) continue;
+      let snap;
+      try {
+        snap = this.snapshot(task.tagId, task);
+      } catch (e) {
+        errors.push(`snapshot ${task.tagId}: ${e.message}`);
+        markKept(task);
+        continue;
+      }
+      const running = snap.commands.some((c) => !terminal.has(c.state) || c.settling);
+      const active =
+        snap.reviewState !== "reviewed" ||
+        snap.reviewRequired ||
+        running ||
+        Boolean(snap.review?.keep?.length);
+      const lastAt = Math.max(
+        ...[snap.createdAt, snap.review?.at, snap.waiting?.at, ...snap.commands.map((c) => c.createdAt)].map(
+          (v) => Date.parse(v) || 0,
+        ),
+      );
+      if (active || (minGraceMs > 0 && now - lastAt < minGraceMs)) {
+        markKept(task);
+      } else {
+        candidates.push({ task, lastAt });
+      }
+    }
+
+    candidates.sort((a, b) => b.lastAt - a.lastAt);
+    for (let i = 0; i < candidates.length; i += 1) {
+      const { task, lastAt } = candidates[i];
+      const keepByCount = i < minRetained;
+      const keepByAge = i < maxRetained && now - lastAt < reviewedAgeMs;
+      if (keepByCount || keepByAge) {
+        markKept(task);
+        continue;
+      }
+      for (const c of task.commands || []) {
+        try {
+          const dir = this.directory(c.commandId);
+          if (locked(dir) || this.starting.has(c.commandId)) {
+            markKept(task);
+            continue;
+          }
+          fs.rmSync(dir, { recursive: true, force: true });
+          this.finals.delete(c.commandId);
+          archivedCommands += 1;
+        } catch (e) {
+          errors.push(`cmd ${c.commandId}: ${e.message}`);
+        }
+      }
+      if (keptSessions.has(task.sessionKey) && (task.commands || []).some((c) => keptCommands.has(c.commandId))) {
+        continue;
+      }
+      try {
+        fs.rmSync(this.file("tasks", task.tagId), { force: true });
+        this._ensureTaskCache().delete(task.tagId);
+        this.index?.get(task.sessionKey)?.delete(task.tagId);
+        if (this.index?.get(task.sessionKey)?.size === 0) this.index.delete(task.sessionKey);
+        archivedTasks += 1;
+      } catch (e) {
+        errors.push(`task ${task.tagId}: ${e.message}`);
+      }
+    }
+
+    const sessionsDir = path.join(this.root, "sessions");
+    for (const f of fs.readdirSync(sessionsDir)) {
+      if (!f.endsWith(".json")) continue;
+      const sessionKey = f.slice(0, -5);
+      if (keptSessions.has(sessionKey)) continue;
+      const full = path.join(sessionsDir, f);
+      try {
+        const st = fs.statSync(full);
+        if (minGraceMs > 0 && now - st.mtimeMs < minGraceMs) {
+          const sess = read(full);
+          if (sess?.contextId) keptContexts.add(sess.contextId);
+          continue;
+        }
+        fs.rmSync(full, { force: true });
+        archivedSessions += 1;
+      } catch (e) {
+        errors.push(`session ${sessionKey}: ${e.message}`);
+      }
+    }
+
+    const contextsDir = path.join(this.root, "contexts");
+    for (const f of fs.readdirSync(contextsDir)) {
+      if (!f.endsWith(".json")) continue;
+      const contextId = f.slice(0, -5);
+      if (keptContexts.has(contextId)) continue;
+      const full = path.join(contextsDir, f);
+      try {
+        const st = fs.statSync(full);
+        if (minGraceMs > 0 && now - st.mtimeMs < minGraceMs) continue;
+        const ctx = read(full);
+        if (ctx?.sessionKey && keptSessions.has(ctx.sessionKey)) continue;
+        fs.rmSync(full, { force: true });
+        archivedContexts += 1;
+      } catch (e) {
+        errors.push(`context ${contextId}: ${e.message}`);
+      }
+    }
+
+    const commandsDir = path.join(this.root, "commands");
+    const orphanCmdGraceMs = reviewedAgeMs > 0 ? Math.max(minGraceMs, 60e3) : 0;
+    for (const entry of fs.readdirSync(commandsDir)) {
+      if (keptCommands.has(entry) || this.starting.has(entry)) continue;
+      const dir = path.join(commandsDir, entry);
+      try {
+        const st = fs.statSync(dir);
+        if (orphanCmdGraceMs > 0 && now - st.mtimeMs < orphanCmdGraceMs) continue;
+        if (locked(dir)) continue;
+        fs.rmSync(dir, { recursive: true, force: true });
+        this.finals.delete(entry);
+        archivedCommands += 1;
+      } catch (e) {
+        errors.push(`orphan-cmd ${entry}: ${e.message}`);
+      }
+    }
+
+    const result = {
+      at: new Date(now).toISOString(),
+      archivedTasks,
+      archivedCommands,
+      archivedSessions,
+      archivedContexts,
+      retainedTasks: this._ensureTaskCache().size,
+      errors,
+    };
     write(path.join(this.root, "prune-last.json"), result);
     return result;
   }
@@ -353,7 +585,7 @@ export class Workbench {
     }
     if (name === "run_command") {
       const tagId = this.sessionTag(session.sessionKey);
-      let task = read(this.file("tasks", tagId));
+      let task = this.readTaskOptional(tagId);
       if (!task) {
         const title = required(args.taskName || "Gateway Task", "taskName", 120).trim();
         task = {
@@ -394,7 +626,7 @@ export class Workbench {
       const context = this.context(args.contextId);
       const taskTitle = required(args.name, "name", 120).trim();
       const tagId = this.sessionTag(context.sessionKey);
-      const existing = read(this.file("tasks", tagId));
+      const existing = this.readTaskOptional(tagId);
       if (existing?.contextOnly) throw new Error("Session task accepts contextId only");
       if (!existing) {
         this.saveTask({
@@ -445,8 +677,8 @@ export class Workbench {
       if (!fs.existsSync(this.helper) || !fs.existsSync(this.pwsh)) {
         throw new Error(`WorkbenchJob helper (${this.helper}) or PowerShell (${this.pwsh}) is missing`);
       }
-      if (this.deleteGuard && GATEWAY_DELETE_PREFILTER.test(command)) {
-        await this.checkDeleteGuard(command);
+      if (this.deleteGuard && GATEWAY_DELETE_PREFILTER.test(command) && mightNeedDeleteGuard(command, cwd, this.guardStateDir)) {
+        await this.checkDeleteGuard(command, cwd);
       }
       const commandId = `c_${randomUUID()}`;
       const dir = this.directory(commandId);
@@ -466,7 +698,7 @@ export class Workbench {
     return { ...this.commandReply({ ...row, ...st }), output };
   }
 
-  checkDeleteGuard(command) {
+  checkDeleteGuard(command, cwd = process.cwd()) {
     if (!fs.existsSync(this.deleteGuard)) {
       throw new Error("[Delete Guard] Guard script is missing; blocked by fail-closed policy");
     }
@@ -475,6 +707,7 @@ export class Workbench {
         this.pwsh,
         ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", this.deleteGuard, "-Flavor", "antigravity", "-StateDir", this.guardStateDir],
         {
+          cwd,
           windowsHide: true,
           stdio: ["pipe", "pipe", "pipe"],
         },
@@ -552,16 +785,47 @@ export class Workbench {
   }
 
   async wait(commandId, ms, untilRoot = false) {
+    if (ms <= 0) return;
     const rootAlreadyExited = Boolean(this.state(commandId).rootExitedAt);
     let rootSeen = 0;
-    for (const end = Date.now() + ms; Date.now() < end;) {
-      const st = this.state(commandId);
-      if (terminal.has(st.state) && !st.settling) return;
-      if (untilRoot && !rootAlreadyExited && st.rootExitedAt) {
-        rootSeen ||= Date.now();
-        if (Date.now() - rootSeen >= ROOT_GRACE) return;
+    const dir = this.directory(commandId);
+    const end = Date.now() + ms;
+    let watcher = null;
+    let notify = null;
+    try {
+      watcher = fs.watch(dir, () => {
+        if (notify) {
+          const fn = notify;
+          notify = null;
+          fn();
+        }
+      });
+      watcher.on("error", () => {});
+    } catch {}
+    try {
+      while (Date.now() < end) {
+        const st = this.state(commandId);
+        if (terminal.has(st.state) && !st.settling) return;
+        if (untilRoot && !rootAlreadyExited && st.rootExitedAt) {
+          rootSeen ||= Date.now();
+          if (Date.now() - rootSeen >= ROOT_GRACE) return;
+        }
+        const slice = st.settling ? 12 : 45;
+        const rem = Math.min(slice, Math.max(1, end - Date.now()));
+        await new Promise((resolve) => {
+          const t = setTimeout(() => {
+            if (notify === wake) notify = null;
+            resolve();
+          }, rem);
+          function wake() {
+            clearTimeout(t);
+            resolve();
+          }
+          notify = wake;
+        });
       }
-      await delay(Math.min(100, Math.max(1, end - Date.now())));
+    } finally {
+      try { watcher?.close(); } catch {}
     }
   }
 
@@ -762,6 +1026,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const port = Number(arg("--port", "27623"));
   server.listen(port, "127.0.0.1", () => {
     wb.recover();
+    setTimeout(() => { try { wb.prune(); } catch {} }, 15000).unref();
+    setInterval(() => { try { wb.prune(); } catch {} }, 6 * HOUR).unref();
     console.log(`READY ai-workbench http://127.0.0.1:${port}`);
   });
   server.on("error", (e) => {

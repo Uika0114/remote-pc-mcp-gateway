@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -28,6 +29,29 @@ const DEFAULT_EXCLUDES = [
 
 const WIN = process.platform === "win32";
 const rootsRealCache = new Map();
+let cachedRgBinary = null;
+
+function resolveRgBinary() {
+  if (cachedRgBinary) return cachedRgBinary;
+  const exts = WIN ? [".exe"] : [""];
+  const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  for (const rawDir of dirs) {
+    const dir = rawDir.replace(/^"|"$/g, "");
+    for (const ext of exts) {
+      const cand = path.join(dir, `rg${ext}`);
+      try {
+        if (!fs.existsSync(cand) || !fs.statSync(cand).isFile()) continue;
+        const probe = spawnSync(cand, ["--version"], { windowsHide: true, timeout: 1500, stdio: "ignore" });
+        if (probe.status === 0) {
+          cachedRgBinary = cand;
+          return cand;
+        }
+      } catch {}
+    }
+  }
+  cachedRgBinary = "rg";
+  return cachedRgBinary;
+}
 
 async function realpathSafe(p) {
   try { return await fsp.realpath(p); }
@@ -214,7 +238,7 @@ export async function grepFiles(args = {}, allowedRoots = []) {
   try {
     return await grepWithRg(opts);
   } catch (e) {
-    if (e && e.code === "ENOENT") {
+    if (e && (e.code === "ENOENT" || e.rgFallback)) {
       try { return await grepWithJs(opts); }
       catch (e2) { return errorResult(`grep_files (js fallback) failed: ${e2.message}`); }
     }
@@ -233,7 +257,7 @@ function grepWithRg(opts) {
     for (const ex of DEFAULT_EXCLUDES) rgArgs.push("--glob", `!**/${ex}/**`);
     rgArgs.push("--", opts.pattern, target);
 
-    const child = spawn("rg", rgArgs, { windowsHide: true, cwd });
+    const child = spawn(resolveRgBinary(), rgArgs, { windowsHide: true, cwd });
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     let pend = [];
@@ -307,7 +331,11 @@ function grepWithRg(opts) {
     });
     child.stderr.on("data", (d) => { err += d; });
     child.on("close", (code) => {
-      if (code === 2 && !stopped) return reject(new Error(err.trim() || "ripgrep error"));
+      if (code !== 0 && code !== 1 && !stopped) {
+        const failure = new Error(err.trim() || `ripgrep error (exit ${code})`);
+        if (code !== 2) failure.rgFallback = true;
+        return reject(failure);
+      }
       if (!stopped && pend.length) emit(pend.join(""));
       const note = stopped === "memory"
         ? "output truncated early to protect memory; narrow the search"
@@ -564,26 +592,26 @@ function toRgRootedGlob(pat) {
   return n.startsWith("**/") || n === "**" ? n : `/${n}`;
 }
 
-function searchFilesWithRg({ walkRoot, normPattern, rawExcludes, matchRe, excludeRes, maxResults, realRoots }) {
+function searchFilesWithRg({ walkRoot, normPattern, rawExcludes, matchRe, excludeRes, maxResults, realRoots, includeDirs = false }) {
   return new Promise((resolve, reject) => {
     const globFlag = WIN ? "--iglob" : "--glob";
     const rgArgs = ["--files", "--hidden", "--no-ignore", "--color", "never"];
     for (const ex of DEFAULT_EXCLUDES) rgArgs.push(globFlag, `!**/${ex}/**`);
     for (const ep of rawExcludes) rgArgs.push(globFlag, `!${toRgRootedGlob(ep)}`);
-    rgArgs.push(globFlag, toRgRootedGlob(normPattern), ".");
+    if (!includeDirs) rgArgs.push(globFlag, toRgRootedGlob(normPattern));
+    rgArgs.push(".");
 
-    const child = spawn("rg", rgArgs, { windowsHide: true, cwd: walkRoot });
+    const child = spawn(resolveRgBinary(), rgArgs, { windowsHide: true, cwd: walkRoot });
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     let rem = "";
     let err = "";
     const rawRelPaths = [];
+    const seenDirs = includeDirs ? new Set() : null;
     let stopped = false;
 
-    const pushLine = (line) => {
-      const clean = line.endsWith("\r") ? line.slice(0, -1) : line;
-      if (!clean) return;
-      const rel = clean.replace(/\\/g, "/").replace(/^\.\//, "");
+    const tryAddCandidate = (rel) => {
+      if (stopped) return;
       if (!matchRe.test(rel) || excludeRes.some((re) => re.test(rel))) return;
       if (rawRelPaths.length >= maxResults) {
         stopped = true;
@@ -591,6 +619,25 @@ function searchFilesWithRg({ walkRoot, normPattern, rawExcludes, matchRe, exclud
         return;
       }
       rawRelPaths.push(rel);
+    };
+
+    const pushLine = (line) => {
+      const clean = line.endsWith("\r") ? line.slice(0, -1) : line;
+      if (!clean) return;
+      const rel = clean.replace(/\\/g, "/").replace(/^\.\//, "");
+      if (includeDirs) {
+        let slash = rel.indexOf("/");
+        while (slash > 0 && !stopped) {
+          const dirRel = rel.slice(0, slash);
+          const dirKey = WIN ? dirRel.toLowerCase() : dirRel;
+          if (!seenDirs.has(dirKey)) {
+            seenDirs.add(dirKey);
+            tryAddCandidate(dirRel);
+          }
+          slash = rel.indexOf("/", slash + 1);
+        }
+      }
+      tryAddCandidate(rel);
     };
 
     child.on("error", reject);
@@ -607,7 +654,7 @@ function searchFilesWithRg({ walkRoot, normPattern, rawExcludes, matchRe, exclud
     });
     child.stderr.on("data", (d) => { err = (err + d).slice(-1000); });
     child.on("close", async (code) => {
-      if (code === 2 && !stopped) return reject(new Error(err.trim() || "rg --files error"));
+      if (code !== 0 && code !== 1 && !stopped) return reject(new Error(err.trim() || `rg --files error (exit ${code})`));
       if (!stopped && rem) pushLine(rem);
       const matches = [];
       for (const rel of rawRelPaths) {
@@ -655,13 +702,20 @@ export async function searchFiles(args = {}, allowedRoots = []) {
 
   if (canRecurse) {
     try {
-      const rgRes = await searchFilesWithRg({ walkRoot, normPattern, rawExcludes, matchRe, excludeRes, maxResults, realRoots });
       const looksLikeFilePattern = /\.[^./*?]+$/.test(normPattern);
-      if (rgRes.matches.length > 0 || rgRes.stopReason || looksLikeFilePattern) {
-        let out = rgRes.matches.length ? rgRes.matches.join("\n") : "No matches found";
-        if (rgRes.stopReason) out += `\n... [${rgRes.stopReason}]`;
-        return textResult(truncateText(out, rgRes.stopReason));
-      }
+      const rgRes = await searchFilesWithRg({
+        walkRoot,
+        normPattern,
+        rawExcludes,
+        matchRe,
+        excludeRes,
+        maxResults,
+        realRoots,
+        includeDirs: !looksLikeFilePattern,
+      });
+      let out = rgRes.matches.length ? rgRes.matches.join("\n") : "No matches found";
+      if (rgRes.stopReason) out += `\n... [${rgRes.stopReason}]`;
+      return textResult(truncateText(out, rgRes.stopReason));
     } catch {}
   }
 

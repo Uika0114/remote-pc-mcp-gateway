@@ -96,9 +96,43 @@ export function createWorkbenchAdapter({ url, token, instance = "local-pc" }) {
     return { ...task, contextId };
   }
 
-  async function poll(taskId, timeout, signal, owner) {
-    const task = await locate(taskId, owner, signal);
-    const command = task.commands.find((x) => x.requestId === taskId);
+  async function finalizeCompleted({ taskId, owner, contextId, commandId, state, exitCode, timedOut, stdout, stderr, truncated }, signal) {
+    let reviewRequired = true;
+    if (state === "exited" && !timedOut) {
+      const completeHook = await request(
+        "/hook",
+        { phase: "complete", agent: "mcp-gateway", sessionId: sessionIdOf(taskId, owner), contextId, turnId: taskId },
+        signal,
+      );
+      reviewRequired = Boolean(completeHook?.required);
+    }
+    return jsonResult(
+      {
+        status: "completed",
+        task_id: taskId,
+        command_id: commandId,
+        state,
+        exitCode,
+        timedOut: timedOut || false,
+        stdout,
+        stderr,
+        truncated,
+        review_required: reviewRequired,
+        ...(reviewRequired ? { next_action: "Call workbench_status, inspect resources, then workbench_review with the latest revision." } : {}),
+      },
+      state !== "exited" || exitCode !== 0,
+      true,
+    );
+  }
+
+  async function poll(taskId, timeout, signal, owner, known = null) {
+    let contextId = known?.contextId;
+    let command = known?.commandId ? { commandId: known.commandId } : null;
+    if (!contextId || !command) {
+      const task = await locate(taskId, owner, signal);
+      contextId = task.contextId;
+      command = task.commands.find((x) => x.requestId === taskId);
+    }
     if (!command) {
       return jsonResult({
         status: "needs_review",
@@ -119,7 +153,7 @@ export function createWorkbenchAdapter({ url, token, instance = "local-pc" }) {
     do {
       last = await call(
         "get_command_output",
-        { contextId: task.contextId, commandId: command.commandId, offset, maxBytes: 65536, waitMs: 1000, entries: true },
+        { contextId, commandId: command.commandId, offset, maxBytes: 65536, waitMs: 2500, entries: true },
         signal,
       );
       offset = last.nextOffset;
@@ -129,34 +163,23 @@ export function createWorkbenchAdapter({ url, token, instance = "local-pc" }) {
         else stdout = append(stdout, entry.text);
       }
       if (TERMINAL_STATES.has(last.state) && !last.settling && !last.hasMore) {
-        let reviewRequired = true;
-        if (last.state === "exited" && !last.timedOut) {
-          const completeHook = await request(
-            "/hook",
-            { phase: "complete", agent: "mcp-gateway", sessionId: sessionIdOf(taskId, owner), contextId: task.contextId, turnId: taskId },
-            signal,
-          );
-          reviewRequired = Boolean(completeHook?.required);
-        }
-        return jsonResult(
+        return finalizeCompleted(
           {
-            status: "completed",
-            task_id: taskId,
-            command_id: command.commandId,
+            taskId,
+            owner,
+            contextId,
+            commandId: command.commandId,
             state: last.state,
             exitCode: last.exitCode,
-            timedOut: last.timedOut || false,
+            timedOut: last.timedOut,
             stdout,
             stderr,
             truncated,
-            review_required: reviewRequired,
-            ...(reviewRequired ? { next_action: "Call workbench_status, inspect resources, then workbench_review with the latest revision." } : {}),
           },
-          last.state !== "exited" || last.exitCode !== 0,
-          true,
+          signal,
         );
       }
-      if (!last.hasMore) await delay(250, undefined, { signal });
+      if (!last.hasMore) await delay(80, undefined, { signal });
     } while (Date.now() < deadline);
     throw new Error("WORKBENCH connection recovery timed out");
   }
@@ -166,7 +189,8 @@ export function createWorkbenchAdapter({ url, token, instance = "local-pc" }) {
     async run({ commandLine, exec, args, cwd, timeout, signal, commandId, owner }) {
       const contextId = await contextOf(commandId, owner, signal, true);
       const command = commandLine || `& ${[exec, ...args].map(psQuote).join(" ")}; exit $LASTEXITCODE`;
-      await call(
+      const inlineWaitMs = Math.min(1500, Math.max(200, Math.floor((Number(timeout) || 30) * 500)));
+      const first = await call(
         "run_command",
         {
           contextId,
@@ -176,11 +200,40 @@ export function createWorkbenchAdapter({ url, token, instance = "local-pc" }) {
           command,
           cwd,
           timeoutSeconds: timeout,
-          waitMs: 0,
+          waitMs: inlineWaitMs,
+          entries: true,
         },
         signal,
       );
-      return poll(commandId, timeout, signal, owner);
+      if (first?.commandId && TERMINAL_STATES.has(first.state) && !first.settling && !first.output?.hasMore) {
+        let stdout = "";
+        let stderr = "";
+        let truncated = Boolean(first.output?.truncated);
+        const append = (value, extra) => {
+          if (value.length + extra.length > 1024 * 1024) truncated = true;
+          return (value + extra).slice(0, 1024 * 1024);
+        };
+        for (const entry of first.output?.entries || []) {
+          if (entry.stream === "stderr") stderr = append(stderr, entry.text);
+          else stdout = append(stdout, entry.text);
+        }
+        return finalizeCompleted(
+          {
+            taskId: commandId,
+            owner,
+            contextId,
+            commandId: first.commandId,
+            state: first.state,
+            exitCode: first.exitCode,
+            timedOut: first.timedOut,
+            stdout,
+            stderr,
+            truncated,
+          },
+          signal,
+        );
+      }
+      return poll(commandId, timeout, signal, owner, first?.commandId ? { contextId, commandId: first.commandId } : null);
     },
     async manage(name, args, owner, signal) {
       const task = await locate(args.task_id, owner, signal);

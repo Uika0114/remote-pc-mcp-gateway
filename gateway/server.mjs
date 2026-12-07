@@ -1,7 +1,8 @@
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { appendFile, mkdir, readFile, rename, stat } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { mkdir, open, readFile, rename, stat } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -91,28 +92,77 @@ export async function createGatewayServer(overrides = {}) {
   }
 
   let auditWriteChain = Promise.resolve();
+  let auditHandle = null;
+  let auditBytes = 0;
+  let auditDirReady = false;
+  let auditClosed = false;
+
+  async function ensureAuditHandle() {
+    if (auditHandle) return auditHandle;
+    if (!auditDirReady) {
+      await mkdir(path.dirname(auditLog), { recursive: true });
+      auditDirReady = true;
+    }
+    auditHandle = await open(auditLog, "a");
+    try {
+      auditBytes = (await auditHandle.stat()).size;
+    } catch {
+      auditBytes = 0;
+    }
+    return auditHandle;
+  }
+
   async function rotateAuditIfNeeded() {
-    if (!auditLog) return;
+    if (!auditLog || auditBytes < auditMaxBytes) return;
+    if (auditHandle) {
+      try { await auditHandle.close(); } catch {}
+      auditHandle = null;
+    }
     try {
       const current = await stat(auditLog);
-      if (current.size < auditMaxBytes) return;
+      if (current.size < auditMaxBytes) {
+        auditBytes = current.size;
+        return;
+      }
       for (let index = auditMaxFiles - 1; index >= 1; index -= 1) {
         try { await rename(`${auditLog}.${index}`, `${auditLog}.${index + 1}`); } catch {}
       }
       try { await rename(auditLog, `${auditLog}.1`); } catch {}
+      auditBytes = 0;
     } catch {}
   }
 
   async function audit(event, fields = {}) {
-    if (!auditLog) return;
+    if (!auditLog || auditClosed) return;
     const entry = { ts: new Date().toISOString(), event, ...fields };
+    const line = `${JSON.stringify(entry)}\n`;
+    const lineBytes = Buffer.byteLength(line);
     const write = auditWriteChain.then(async () => {
-      await mkdir(path.dirname(auditLog), { recursive: true });
+      if (auditClosed) return;
+      await ensureAuditHandle();
       await rotateAuditIfNeeded();
-      await appendFile(auditLog, `${JSON.stringify(entry)}\n`, "utf8");
+      const fh = await ensureAuditHandle();
+      await fh.write(line, null, "utf8");
+      auditBytes += lineBytes;
     });
-    auditWriteChain = write.catch(() => {});
+    auditWriteChain = write.catch(() => {
+      if (auditHandle) {
+        const old = auditHandle;
+        auditHandle = null;
+        void old.close().catch(() => {});
+      }
+    });
     try { await write; } catch {}
+  }
+
+  async function closeAudit() {
+    auditClosed = true;
+    try { await auditWriteChain; } catch {}
+    if (auditHandle) {
+      const fh = auditHandle;
+      auditHandle = null;
+      try { await fh.close(); } catch {}
+    }
   }
 
   const workbench = createWorkbenchAdapter({
@@ -150,17 +200,42 @@ export async function createGatewayServer(overrides = {}) {
   const serverInstructions = `${RECOVERY_INSTRUCTIONS}\n\n${MULTI_CLIENT_INSTRUCTIONS}\n\n${baseInstructions}`;
   const googleServerInstructions = `${RECOVERY_INSTRUCTIONS}\n\n${MULTI_CLIENT_INSTRUCTIONS}\n\n${GOOGLE_BRIDGE_INSTRUCTIONS}\n\n${baseInstructions}`;
 
+  const READ_CHROME_TOOLS = new Set([
+    "list_pages", "take_snapshot", "take_screenshot", "get_console_message",
+    "list_console_messages", "get_network_request", "list_network_requests",
+  ]);
+  const READ_FS_TOOLS = new Set([
+    "read_file", "read_text_file", "read_media_file", "read_multiple_files", "list_directory",
+    "list_directory_with_sizes", "directory_tree", "directory_tree_limited", "search_files",
+    "get_file_info", "list_allowed_directories", "read_file_lines", "grep_files",
+  ]);
+
+  function isEphemeralReadOnlyTool(name, args) {
+    if (name.startsWith("git_") || name === "skills_catalog" || name === "agy_context") return true;
+    if (name.startsWith("fs_")) {
+      const sub = name.slice(3);
+      return READ_FS_TOOLS.has(sub) || Boolean(args?.dryRun) || Boolean(args?.dry_run);
+    }
+    return false;
+  }
+
   const serviceLanes = createServiceLanes(DEFAULT_LANE_CONFIG);
   const sessions = new Map();
   const statelessSessions = new Set();
   const operationContexts = new Set();
   const sourceCatalogs = new Map();
   const fileWriteLocks = new Map();
+  let sharedFsUpstream = null;
+  let sharedFsConnecting = null;
+  const chromeOwnerPool = new Map();
+  const chromeOwnerConnecting = new Map();
+  let gatewayClosing = false;
 
   const recovery = createRecoveryTasks({
     run: runRecoverableTask,
     audit,
     journal: createTaskJournal(overrides.taskDir ?? readEnv("MCP_GATEWAY_TASK_DIR", "CHATGPT_GATEWAY_TASK_DIR", "")),
+    shouldJournal: (name, args) => !isEphemeralReadOnlyTool(name, args),
     waitMs: envInt("MCP_GATEWAY_WAIT_MS", "CHATGPT_GATEWAY_WAIT_MS", 18000, 100, 20000),
     totalMs: envInt("MCP_GATEWAY_RECOVERY_MS", "CHATGPT_GATEWAY_RECOVERY_MS", 120000, 1000, 600000),
     retryBaseMs: envInt("MCP_GATEWAY_RETRY_MS", "CHATGPT_GATEWAY_RETRY_MS", 1000, 50, 8000),
@@ -178,7 +253,10 @@ export async function createGatewayServer(overrides = {}) {
     return textResult(error instanceof Error ? error.message : String(error), true);
   }
 
+  const filesOnly = !enableCommands && !enableChrome && !enableContextTools;
+
   function customTools(platform = "openai") {
+    if (filesOnly) return [];
     const tools = [
       ...workbenchTools,
       waitTool,
@@ -285,12 +363,17 @@ export async function createGatewayServer(overrides = {}) {
           const results = await Promise.allSettled(
             sources.map(async (source) => {
               const client = await ensureUpstream(session, source);
-              const result = await client.listTools(undefined, { timeout: 8000, signal: session.abort.signal });
-              const mapped = (source === "fs" ? filterUpstreamTools(result.tools, mode) : result.tools)
-                .map((tool) => namespaceTool(source, tool))
-                .filter(Boolean);
-              sourceCatalogs.set(source, mapped);
-              return mapped;
+              try {
+                const result = await client.listTools(undefined, { timeout: 8000, signal: session.abort.signal });
+                const mapped = (source === "fs" ? filterUpstreamTools(result.tools, mode) : result.tools)
+                  .map((tool) => namespaceTool(source, tool))
+                  .filter(Boolean);
+                sourceCatalogs.set(source, mapped);
+                return mapped;
+              } catch (err) {
+                if (recoveringError(err)) invalidateUpstream(session, source, client);
+                throw err;
+              }
             }),
           );
           const platform = session.platform || "openai";
@@ -336,6 +419,9 @@ export async function createGatewayServer(overrides = {}) {
     mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
       session.lastActivity = Date.now();
       const name = String(request.params.name || "");
+      if (filesOnly && (!name.startsWith("fs_") || !isUpstreamToolAllowed(name.slice(3), mode))) {
+        return toolError(`tool is disabled by files-only gateway policy: ${name}`);
+      }
       const args = request.params.arguments || {};
       session.active += 1;
       try {
@@ -414,23 +500,11 @@ export async function createGatewayServer(overrides = {}) {
     return session;
   }
 
-  const READ_CHROME_TOOLS = new Set([
-    "list_pages", "take_snapshot", "take_screenshot", "get_console_message",
-    "list_console_messages", "get_network_request", "list_network_requests",
-  ]);
-  const READ_FS_TOOLS = new Set([
-    "read_file", "read_text_file", "read_media_file", "read_multiple_files", "list_directory",
-    "list_directory_with_sizes", "directory_tree", "directory_tree_limited", "search_files",
-    "get_file_info", "list_allowed_directories", "read_file_lines", "grep_files",
-  ]);
-
   async function runRecoverableTask(task) {
     const context = {
       id: task.id,
       commandId: task.id,
       owner: task.owner,
-      upstreams: new Map(),
-      upstreamPromises: new Map(),
       abort: new AbortController(),
     };
     operationContexts.add(context);
@@ -446,41 +520,112 @@ export async function createGatewayServer(overrides = {}) {
     } finally {
       context.abort.abort();
       task.abort.signal.removeEventListener("abort", cancel);
-      await Promise.allSettled([...context.upstreamPromises.values()]);
-      await Promise.allSettled([...context.upstreams.values()].map(closeUpstream));
       operationContexts.delete(context);
     }
   }
 
-  async function ensureUpstream(session, source = "fs") {
-    session.abort.signal.throwIfAborted();
-    if (source === "chrome" && !enableChrome) throw new Error("Chrome MCP is disabled by gateway policy");
-    if (session.upstreams.has(source)) return session.upstreams.get(source).client;
-    if (session.upstreamPromises.has(source)) return session.upstreamPromises.get(source);
-    const config = source === "chrome" ? { url: chromeUrl, token: chromeToken } : { url: fsUrl, token: fsToken };
-    const promise = (async () => {
-      const client = new Client({ name: `remote-pc-mcp-gateway-${source}`, version: "1.0.0" });
-      const headers = config.token ? { Authorization: `Bearer ${config.token}` } : {};
-      const transport = new StreamableHTTPClientTransport(new URL(config.url), {
-        requestInit: { headers },
-        reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 250, maxReconnectionDelay: 500 },
-      });
-      try {
-        await client.connect(transport, { timeout: 15_000, signal: session.abort.signal });
-        session.abort.signal.throwIfAborted();
-        session.upstreams.set(source, { client, transport });
-        await audit("upstream_open", { session: sessionTag(session.id), source });
-        return client;
-      } catch (error) {
-        await closeUpstream({ client, transport });
-        throw error;
+  function invalidateUpstream(session, source, failedClient) {
+    if (source === "fs") {
+      if (sharedFsUpstream && (!failedClient || sharedFsUpstream.client === failedClient)) {
+        const old = sharedFsUpstream;
+        sharedFsUpstream = null;
+        void closeUpstream(old);
       }
-    })();
-    session.upstreamPromises.set(source, promise);
+      return;
+    }
+    const ownerKey = String(session?.owner || session?.id || "anon");
+    const entry = chromeOwnerPool.get(ownerKey);
+    if (entry && (!failedClient || entry.client === failedClient)) {
+      chromeOwnerPool.delete(ownerKey);
+      void closeUpstream(entry);
+    }
+  }
+
+  async function connectPooledClient(source, sessionLabel) {
+    const config = source === "chrome" ? { url: chromeUrl, token: chromeToken } : { url: fsUrl, token: fsToken };
+    const client = new Client({ name: `remote-pc-mcp-gateway-${source}`, version: "1.0.0" });
+    const headers = config.token ? { Authorization: `Bearer ${config.token}` } : {};
+    const transport = new StreamableHTTPClientTransport(new URL(config.url), {
+      requestInit: { headers },
+      reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 250, maxReconnectionDelay: 500 },
+    });
+    try {
+      await client.connect(transport, { timeout: 15_000 });
+      if (gatewayClosing) {
+        await closeUpstream({ client, transport });
+        throw new Error("gateway is closing");
+      }
+      await audit("upstream_open", { session: sessionLabel, source });
+      return { client, transport, lastUsed: Date.now() };
+    } catch (error) {
+      await closeUpstream({ client, transport });
+      throw error;
+    }
+  }
+
+  async function ensureUpstream(session, source = "fs") {
+    session?.abort?.signal?.throwIfAborted();
+    if (gatewayClosing) throw new Error("gateway is closing");
+    if (source === "chrome") {
+      if (!enableChrome) throw new Error("Chrome MCP is disabled by gateway policy");
+      const ownerKey = String(session?.owner || session?.id || "anon");
+      const existing = chromeOwnerPool.get(ownerKey);
+      if (existing) {
+        existing.lastUsed = Date.now();
+        return existing.client;
+      }
+      if (chromeOwnerConnecting.has(ownerKey)) return chromeOwnerConnecting.get(ownerKey);
+      if (chromeOwnerPool.size >= 16) {
+        let oldestKey = null;
+        let oldestTs = Infinity;
+        for (const [k, v] of chromeOwnerPool) {
+          if (v.lastUsed < oldestTs) {
+            oldestTs = v.lastUsed;
+            oldestKey = k;
+          }
+        }
+        if (oldestKey !== null) {
+          const evicted = chromeOwnerPool.get(oldestKey);
+          chromeOwnerPool.delete(oldestKey);
+          void closeUpstream(evicted);
+        }
+      }
+      const promise = connectPooledClient("chrome", sessionTag(ownerKey)).then((entry) => {
+        const drop = () => {
+          if (chromeOwnerPool.get(ownerKey) === entry) chromeOwnerPool.delete(ownerKey);
+        };
+        entry.client.onclose = drop;
+        entry.transport.onclose = drop;
+        chromeOwnerPool.set(ownerKey, entry);
+        return entry.client;
+      });
+      chromeOwnerConnecting.set(ownerKey, promise);
+      try {
+        return await promise;
+      } finally {
+        chromeOwnerConnecting.delete(ownerKey);
+      }
+    }
+
+    if (sharedFsUpstream) {
+      sharedFsUpstream.lastUsed = Date.now();
+      return sharedFsUpstream.client;
+    }
+    if (sharedFsConnecting) return sharedFsConnecting;
+    const promise = connectPooledClient("fs", sessionTag(session?.owner || session?.id || "shared-fs")).then((entry) => {
+      const drop = () => {
+        if (sharedFsUpstream === entry) sharedFsUpstream = null;
+      };
+      entry.client.onclose = drop;
+      entry.transport.onclose = drop;
+      sharedFsUpstream = entry;
+      return entry.client;
+    });
+    sharedFsConnecting = promise;
     try {
       return await promise;
     } finally {
-      session.upstreamPromises.delete(source);
+      sharedFsConnecting = null;
     }
   }
 
@@ -527,24 +672,18 @@ export async function createGatewayServer(overrides = {}) {
     const now = Date.now();
     if (now - workspaceRootsRefreshedAt < 5_000) return workspaceRootsCache;
     workspaceRootsRefreshedAt = now;
-    const client = new Client({ name: "remote-pc-mcp-gateway-roots", version: "1.0.0" });
-    let transport;
+    let client;
     try {
-      const headers = fsToken ? { Authorization: `Bearer ${fsToken}` } : {};
-      transport = new StreamableHTTPClientTransport(new URL(fsUrl), {
-        requestInit: { headers },
-        reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 250, maxReconnectionDelay: 500 },
-      });
-      await client.connect(transport);
-      const res = await client.callTool({ name: "list_allowed_directories", arguments: {} });
+      client = await ensureUpstream({ owner: "roots-cache" }, "fs");
+      const res = await client.callTool({ name: "list_allowed_directories", arguments: {} }, undefined, { timeout: 5_000 });
       const text = (res?.content || []).map((c) => (c?.type === "text" ? c.text : "")).join("\n");
       const roots = text
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter((line) => /^[A-Za-z]:[\\/]/.test(line) || line.startsWith("/"));
       if (roots.length) workspaceRootsCache = [workspaceRoot, ...roots];
-    } finally {
-      await closeUpstream({ client, transport });
+    } catch (err) {
+      if (recoveringError(err)) invalidateUpstream({ owner: "roots-cache" }, "fs", client);
     }
     return workspaceRootsCache;
   }
@@ -558,6 +697,62 @@ export async function createGatewayServer(overrides = {}) {
     }
   }
 
+  function execDirectGit(gitArgs, cwd, timeoutSec, signal) {
+    return new Promise((resolve, reject) => {
+      const child = spawn("git", ["--no-optional-locks", ...gitArgs], {
+        cwd,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_OPTIONAL_LOCKS: "0",
+        },
+      });
+      let stdout = "";
+      let stderr = "";
+      let truncated = false;
+      let timedOut = false;
+      let settled = false;
+      const capAppend = (cur, chunk) => {
+        const str = chunk.toString("utf8");
+        if (cur.length + str.length > 1024 * 1024) truncated = true;
+        return cur.length >= 1024 * 1024 ? cur : (cur + str).slice(0, 1024 * 1024);
+      };
+      const onAbort = () => {
+        try { child.kill(); } catch {}
+      };
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try { child.kill(); } catch {}
+      }, timeoutSec * 1000);
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      child.stdout.on("data", (chunk) => { stdout = capAppend(stdout, chunk); });
+      child.stderr.on("data", (chunk) => { stderr = capAppend(stderr, chunk); });
+      child.once("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      });
+      child.once("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve({
+          exitCode: timedOut ? 124 : (code ?? 1),
+          timedOut,
+          stdout,
+          stderr,
+          truncated,
+        });
+      });
+    });
+  }
+
   async function callGit(name, args, signal, commandId, owner) {
     const cwd = await resolveWorkspaceCwd(args.cwd);
     const extra = validateGitArgs(args.extra_args || []);
@@ -568,7 +763,32 @@ export async function createGatewayServer(overrides = {}) {
       git_show: ["show", "--stat"],
     }[name];
     if (!prefix) return toolError(`unknown git tool: ${name}`);
-    return workbench.run({ exec: "git", args: prefix.concat(extra), cwd, timeout: 120, signal, commandId, owner });
+    const fullArgs = prefix.concat(extra);
+    try {
+      const res = await execDirectGit(fullArgs, cwd, 60, signal);
+      const out = textResult(
+        JSON.stringify({
+          status: "completed",
+          task_id: commandId,
+          command_id: commandId,
+          state: "exited",
+          exitCode: res.exitCode,
+          timedOut: res.timedOut,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          ...(res.truncated ? { truncated: true } : {}),
+          review_required: false,
+        }),
+        res.timedOut || res.exitCode !== 0,
+      );
+      Object.defineProperty(out, "terminalResult", { value: true });
+      return out;
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        return workbench.run({ exec: "git", args: fullArgs, cwd, timeout: 120, signal, commandId, owner });
+      }
+      throw err;
+    }
   }
 
   async function callCommand(args, signal, commandId, owner) {
@@ -683,8 +903,11 @@ export async function createGatewayServer(overrides = {}) {
         if (result?.isError && recoveringError(resultText(result))) throw new Error(resultText(result));
         return result;
       } catch (error) {
-        if (recoveringError(error) && !(target.source === "chrome" ? READ_CHROME_TOOLS : READ_FS_TOOLS).has(target.name)) {
-          error.outcomeUnknown = true;
+        if (recoveringError(error)) {
+          invalidateUpstream(session, target.source, upstream);
+          if (!(target.source === "chrome" ? READ_CHROME_TOOLS : READ_FS_TOOLS).has(target.name)) {
+            error.outcomeUnknown = true;
+          }
         }
         throw error;
       }
@@ -724,9 +947,10 @@ export async function createGatewayServer(overrides = {}) {
         await Promise.allSettled([...session.upstreams.values()].map(closeUpstream));
         session.upstreams.clear();
       } finally {
-        if (session.id) sessions.delete(session.id);
+        const closedId = session.id;
+        if (closedId) sessions.delete(closedId);
         statelessSessions.delete(session);
-        await audit("session_close", { session: sessionTag(session.id) });
+        if (closedId) await audit("session_close", { session: sessionTag(closedId) });
       }
     })();
     return session.closePromise;
@@ -894,23 +1118,37 @@ export async function createGatewayServer(overrides = {}) {
   httpServer.requestTimeout = 120_000;
   httpServer.keepAliveTimeout = 5_000;
 
+  const chromeIdleTtlMs = Math.min(idleMs, 5 * 60_000);
   const sweepTimer = setInterval(() => {
     const now = Date.now();
     for (const [id, session] of sessions) {
       if (!session.active && now - session.lastActivity > idleMs) void closeSession(id, true);
     }
+    for (const [ownerKey, entry] of chromeOwnerPool) {
+      if (now - entry.lastUsed > chromeIdleTtlMs) {
+        chromeOwnerPool.delete(ownerKey);
+        void closeUpstream(entry);
+      }
+    }
   }, Math.min(idleMs, 60_000));
   sweepTimer.unref();
 
   async function close() {
+    gatewayClosing = true;
     clearInterval(sweepTimer);
     oauth.close();
     await recovery.close();
     for (const id of [...sessions.keys()]) await closeSession(id, true);
     await Promise.allSettled([...statelessSessions].map((session) => disposeSession(session)));
+    await Promise.allSettled([sharedFsConnecting, ...chromeOwnerConnecting.values()].filter(Boolean));
+    const pooled = [sharedFsUpstream, ...chromeOwnerPool.values()].filter(Boolean);
+    sharedFsUpstream = null;
+    chromeOwnerPool.clear();
+    await Promise.allSettled(pooled.map(closeUpstream));
     httpServer.closeIdleConnections?.();
     httpServer.closeAllConnections?.();
     await new Promise((resolve) => httpServer.close(() => resolve()));
+    await closeAudit();
   }
 
   await new Promise((resolve, reject) => {

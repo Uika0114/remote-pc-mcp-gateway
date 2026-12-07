@@ -113,10 +113,11 @@ internal static class Program
         return result.ToArray();
     }
 
-    static int[] Ports(uint[] ids) => ReadPorts(ids, 2).Concat(ReadPorts(ids, 23)).Distinct().Order().ToArray();
+    static int[] Ports(uint[] ids) => ids.Length == 0 ? [] : ReadPorts(ids, 2).Concat(ReadPorts(ids, 23)).Distinct().Order().ToArray();
 
     static int[] ReadPorts(uint[] ids, int family)
     {
+        if (ids.Length == 0) return [];
         int size = 0;
         Native.GetExtendedTcpTable(IntPtr.Zero, ref size, false, family, 5, 0);
         if (size <= 0) return [];
@@ -192,6 +193,12 @@ internal static class Program
             output = Drain(outRead, "stdout"); outRead = IntPtr.Zero;
             error = Drain(errRead, "stderr"); errRead = IntPtr.Zero;
             Check(Native.ResumeThread(child.hThread) != uint.MaxValue);
+            using var rootWait = new ManualResetEvent(false)
+            {
+                SafeWaitHandle = new SafeWaitHandle(child.hProcess, false),
+            };
+            var rootExitTask = Task.Run(() => rootWait.WaitOne());
+            int postRootFastPolls = 0;
 
             while (true)
             {
@@ -234,7 +241,23 @@ internal static class Program
                     finalSaveStarted ??= elapsed.Elapsed;
                     if (elapsed.Elapsed - finalSaveStarted.Value >= TimeSpan.FromSeconds(150)) return 1;
                 }
-                await Task.Delay(750);
+                int sliceMs = 750;
+                if (!stopped && !timedOut && spec.TimeoutSeconds is > 0)
+                {
+                    var remMs = (spec.TimeoutSeconds.Value * 1000.0) - elapsed.Elapsed.TotalMilliseconds;
+                    if (remMs <= 0) continue;
+                    if (remMs < sliceMs) sliceMs = Math.Max(1, (int)Math.Ceiling(remMs));
+                }
+                if (!rootDone)
+                {
+                    await Task.WhenAny(rootExitTask, Task.Delay(sliceMs));
+                }
+                else
+                {
+                    int fastDelay = postRootFastPolls switch { 0 => 25, 1 => 50, 2 => 120, _ => sliceMs };
+                    postRootFastPolls++;
+                    await Task.Delay(Math.Min(fastDelay, sliceMs));
+                }
             }
             await Task.WhenAll(output, error);
             return 0;
